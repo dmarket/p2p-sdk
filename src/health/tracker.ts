@@ -30,13 +30,15 @@ export interface Problem {
 
 /**
  * The answer of `GET /v1/health`. `status` is the worst severity among the open problems: `down`, `degraded`, or `ok`
- * with none or with `info` ones only. `version` is the SDK's; `libraryVersion` is the tracker library's, the one
- * DMarket compares with its minimum. Carries no secret and no part of one.
+ * with none or with `info` ones only. `steamProxy` is whether a Steam proxy is held, never which. `version` is the SDK's;
+ * `libraryVersion` is the tracker library's, the one DMarket compares with its minimum. Carries no secret and no part
+ * of one.
  */
 export interface Health {
   readonly status: "ok" | "degraded" | "down";
   readonly problems: readonly Problem[];
   readonly steamTokenExpiresAt: string | null;
+  readonly steamProxy: "set" | "none";
   readonly lastHeartbeatAt: string | null;
   readonly version: string;
   readonly libraryVersion: string;
@@ -81,11 +83,15 @@ export class HealthTracker {
   /** [linked, the key's linked] Steam ids. */
   private refusedKey: [string, string | null] | null = null;
   private steamRead: [ProblemCode, string] | null = null;
+  /** The Steam proxy was last seen down: the reads that failed meanwhile were the proxy's, and go when it is back. */
+  private proxyWasDown = false;
   private readFailedThisCycle = false;
   private readonly throttledDeals = new Set<string>();
   private throttledThisCycle = false;
   private readonly tokenHeldDeals = new Set<string>();
   private tokenHeldThisCycle = false;
+  /** The deals whose creates or cancels waited for the Steam proxy since it last went down. */
+  private readonly proxyHeldDeals = new Set<string>();
   /** Each `cancel_offer` leased while no token was usable and not run since: when it was first and last issued. */
   private readonly cancelsAwaitingToken = new Map<string, { first: number; last: number }>();
   /** The deals `create_offer`s leased while writes are off named in the last two heartbeats. */
@@ -150,6 +156,13 @@ export class HealthTracker {
       case "LinkedSteamIdMismatch":
         this.wrongAccount = [text(event.linkedSteamId), String(event.tokenSteamId)];
         break;
+      // The tracker's state says whether the proxy is down; this ends what the outage left behind.
+      case "SteamProxyUnreachable":
+        this.proxyWasDown = true;
+        break;
+      case "SteamProxyRecovered":
+        this.proxyBack();
+        break;
       case "SteamReadFailed": {
         const reason = text(event.reason);
         this.readFailedThisCycle = true;
@@ -162,6 +175,9 @@ export class HealthTracker {
         if (event.reason === reasons().tokenExpiringDefer) {
           this.tokenHeldThisCycle = true;
           this.tokenHeldDeals.add(deal);
+        } else if (event.reason === reasons().steamProxyUnreachable) {
+          // Not sent at all, so not Steam throttling, and never a failed create or cancel.
+          this.proxyHeldDeals.add(deal);
         } else {
           this.throttledThisCycle = true;
           this.throttledDeals.add(deal);
@@ -237,6 +253,14 @@ export class HealthTracker {
     else if (code !== null) this.proverFailures.set(dealId, failure);
   }
 
+  /** The Steam proxy answers again: what its outage held back or failed is its, and goes. */
+  private proxyBack(): void {
+    this.proxyWasDown = false;
+    this.proxyHeldDeals.clear();
+    deleteWhere(this.proverFailures, (failure) => failure.type === "proxy_unreachable");
+    this.steamRead = null;
+  }
+
   /** At start: the memory limit leaves less than one proof's peak beside what the SDK uses. */
   proverMemoryLow(limitBytes: number, usedBytes: number, peakBytes: number): void {
     const mib = (bytes: number) => String(Math.floor(bytes / MIB));
@@ -286,7 +310,7 @@ export class HealthTracker {
       raise("CLOCK_SKEW", `this host's clock is ${String(seconds)}s off DMarket's: sync it`, tracked);
     }
     if (this.dmarketAuthFailed && !state.clockSkewed) {
-      raise("DMARKET_AUTH_FAILED", "DMarket refused the Trading API key", tracked);
+      raise("DMARKET_AUTH_FAILED", "DMarket refused the Trading API key: if you did not rotate it yourself, revoke all Trading API keys in the DMarket cabinet now", tracked);
     }
     // A heartbeat refused for the account's missing Steam link is answered: DMarket is reachable.
     if (state.steamNotLinked) {
@@ -312,6 +336,15 @@ export class HealthTracker {
         ...this.tokenHeldDeals,
       ]);
     }
+    // A pinned account gets no token held without its proxy: until one is pushed with it, nothing reaches Steam.
+    if (state.steamProxyRequired && state.steamProxy === "none") {
+      raise(
+        "STEAM_PROXY_MISSING",
+        "this account reaches Steam only through a proxy, and none is held since start: push the Steam token with " +
+          "its proxy: PUT /v1/steam/session {accessToken, proxy}",
+        tracked,
+      );
+    }
     const wrong = this.wrongAccount ?? this.refusedPush;
     if (wrong) {
       const [linked, token] = wrong;
@@ -327,7 +360,28 @@ export class HealthTracker {
       const at = isoInstant(state.updateDueTimeMs);
       raise("SDK_UPDATE_DUE", `DMarket's minimum version moves above ${library} at ${at}: update the SDK before then`);
     }
-    if (this.steamRead) raise(...this.steamRead);
+    // A proxy that cannot be reached stops every Steam call and every proof's Steam leg, for every deal.
+    if (state.steamProxyUnreachable) {
+      const downSince = state.steamProxyUnreachableSinceMs;
+      if (downSince !== null && !this.since.has("STEAM_PROXY_UNREACHABLE")) {
+        this.since.set("STEAM_PROXY_UNREACHABLE", downSince);
+      }
+      raise(
+        "STEAM_PROXY_UNREACHABLE",
+        "the proxy pushed with the Steam token cannot be reached: nothing goes to Steam until it answers, or another " +
+          "proxy is pushed: PUT /v1/steam/session",
+        [...tracked, ...this.proxyHeldDeals],
+      );
+      this.proxyWasDown = true;
+    } else {
+      // The tracker's state is live; its recovery event comes only at a cycle's end, and not at all when a push of
+      // another proxy ends the outage first.
+      this.proxyHeldDeals.clear();
+      deleteWhere(this.proverFailures, (failure) => failure.type === "proxy_unreachable");
+      if (this.proxyWasDown) this.proxyBack();
+    }
+    // Behind a proxy that is down every Steam read fails: that is the proxy's problem, not Steam's.
+    if (this.steamRead && !state.steamProxyUnreachable) raise(...this.steamRead);
     if (this.throttledDeals.size > 0) {
       raise("STEAM_RATE_LIMITED", "Steam offer creation is cooling down", this.throttledDeals);
     }
@@ -444,6 +498,7 @@ export class HealthTracker {
       status,
       problems,
       steamTokenExpiresAt: expiresAt === null ? null : isoInstant(expiresAt),
+      steamProxy: state.steamProxy,
       lastHeartbeatAt: this.lastHeartbeatAt === null ? null : isoInstant(this.lastHeartbeatAt),
       version: this.version,
       libraryVersion: this.libraryVersion,

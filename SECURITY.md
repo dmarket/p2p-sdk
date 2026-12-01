@@ -50,3 +50,17 @@ especially valuable:
   identity/shared secrets, and never calls Steam mobile-confirmation endpoints. The user confirms trades themselves,
   outside the SDK.
 - **Non-DMarket trade offers are never annotated or acted on.**
+
+## If you receive "You have re-generated your Trading API Keys"
+
+That email means a **new** Trading API key was registered on your DMarket account and every older key, including
+the one this SDK is running with, stopped working at that moment. If you did not do it yourself, treat the account
+as compromised:
+
+1. In the DMarket cabinet, revoke all Trading API keys (Account → Trading API → *Revoke all*; it asks for your
+   password or 2FA). Do this before anything else — a key the attacker registered keeps working until you do.
+2. Change your DMarket password and sign out of every browser session.
+3. Open your Steam trade offers (`https://steamcommunity.com/my/tradeoffers/sent/`) and cancel any outgoing offer
+   you do not recognise, especially one addressed to an account calling itself "DMarket", "D market" or similar.
+   DMarket never asks you to send items to an account named DMarket; every P2P deal is a trade with the buyer.
+4. Generate a new key and push it to the SDK (`PUT /v1/dmarket/key`) only after step 1.

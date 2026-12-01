@@ -32,6 +32,7 @@ test("only the secret and the data directory are required; everything else has t
   assert.equal(config.listenPort, 8790);
   assert.equal(config.dmarketBaseUrl, defaultBaseUrl());
   assert.equal(config.steamWrites, true);
+  assert.equal(config.steamProxyRequired, false);
   assert.deepEqual(config.prover, {
     enabled: true,
     notaryUrl: defaultNotaryUrl(),
@@ -131,6 +132,8 @@ test("a missing field, a value of the wrong type and null are refused by name", 
     [configText({ prover: null }), "prover must be an object"],
     [configText({}, { enabled: 1 }), "prover.enabled must be true or false"],
     [configText({}, { assetsDir: 7 }), "prover.assetsDir must be a string"],
+    [configText({ steam: true }), "steam must be an object"],
+    [configText({ steam: { proxyRequired: "yes" } }), "steam.proxyRequired must be true or false"],
   ];
   for (const [text, message] of cases) assert.equal(refusal(text).message, message);
 });
@@ -138,6 +141,18 @@ test("a missing field, a value of the wrong type and null are refused by name", 
 test("an unknown key is refused by its name, at the top and in the prover", () => {
   assert.equal(refusal(configText({ listenAddress: "x" })).message, "listenAddress is not a config key");
   assert.equal(refusal(configText({}, { notary: "wss://n/" })).message, "prover.notary is not a config key");
+  assert.equal(refusal(configText({ steam: { proxy: "http://u:p@h:1" } })).message, "steam.proxy is not a config key");
+});
+
+test("steam.proxyRequired pins the account to a Steam proxy from start", () => {
+  assert.equal(parseConfig(configText({ steam: { proxyRequired: true } })).steamProxyRequired, true);
+  assert.equal(parseConfig(configText({ steam: {} })).steamProxyRequired, false);
+});
+
+test("the proof mode and its transport are not config keys: the prover itself reaches Steam", () => {
+  assert.equal(refusal(configText({}, { mode: "proxy" })).message, "prover.mode is not a config key");
+  assert.equal(refusal(configText({}, { mode: "mpc" })).message, "prover.mode is not a config key");
+  assert.equal(refusal(configText({}, { transport: "egress" })).message, "prover.transport is not a config key");
 });
 
 test("a file that is not a JSON object is refused without quoting it", () => {

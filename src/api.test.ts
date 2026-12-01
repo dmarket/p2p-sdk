@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { HEALTH_PATH, KEY_PATH, ManagementApi, STEAM_PATH, type ManagementActions, type PushOutcome } from "./api.js";
+import {
+  HEALTH_PATH,
+  KEY_PATH,
+  ManagementApi,
+  STEAM_PATH,
+  type ManagementActions,
+  type PushOutcome,
+  type SteamProxy,
+} from "./api.js";
 import type { Health } from "./health/tracker.js";
 
 const SECRET = "s".repeat(40);
@@ -11,6 +19,7 @@ const BEARER = `Bearer ${SECRET}`;
 class RecordingActions implements ManagementActions {
   readonly keys: [string, string][] = [];
   readonly tokens: string[] = [];
+  readonly proxies: SteamProxy[] = [];
   keyOutcome: PushOutcome = { type: "held" };
   steamOutcome: PushOutcome = { type: "held" };
   status: Health["status"] = "ok";
@@ -20,14 +29,15 @@ class RecordingActions implements ManagementActions {
     return Promise.resolve(this.keyOutcome);
   }
 
-  putSteamToken(accessToken: string): Promise<PushOutcome> {
+  putSteamToken(accessToken: string, proxy: SteamProxy): Promise<PushOutcome> {
     this.tokens.push(accessToken);
+    this.proxies.push(proxy);
     return Promise.resolve(this.steamOutcome);
   }
 
   health(): Health {
     const status = this.status;
-    return { status, problems: [], steamTokenExpiresAt: null, lastHeartbeatAt: null, version: "0.1.0", libraryVersion: "1.2.3" };
+    return { status, problems: [], steamTokenExpiresAt: null, steamProxy: "none", lastHeartbeatAt: null, version: "0.1.0", libraryVersion: "1.2.3" };
   }
 }
 
@@ -58,6 +68,31 @@ test("a token for another account is a conflict", async () => {
   assert.equal(response.status, 409);
   assert.deepEqual(JSON.parse(response.body), { error: "STEAM_WRONG_ACCOUNT", reason: "the token is for 2, not 1" });
   assert.ok(!response.body.includes("eyJsecret"));
+});
+
+test("a token push passes its proxy on as sent, null included: whether it may drop one is the sdk's call", async () => {
+  const actions = new RecordingActions();
+  const api = new ManagementApi(SECRET, actions);
+  const proxy = "http://user:proxy-pass@203.0.113.7:3128";
+  for (const body of [{ accessToken: "t1" }, { accessToken: "t2", proxy }, { accessToken: "t3", proxy: null }]) {
+    assert.deepEqual(await api.handle("PUT", STEAM_PATH, BEARER, JSON.stringify(body)), { status: 204, body: "" });
+  }
+  assert.deepEqual(actions.tokens, ["t1", "t2", "t3"]);
+  assert.deepEqual(actions.proxies, [undefined, proxy, null]);
+});
+
+test("a proxy that is neither a string nor null is refused whole, without quoting it", async () => {
+  const actions = new RecordingActions();
+  const api = new ManagementApi(SECRET, actions);
+  for (const proxy of [3128, false, { url: "http://user:proxy-pass@h:1" }, ["http://user:proxy-pass@h:1"]]) {
+    const response = await api.handle("PUT", STEAM_PATH, BEARER, JSON.stringify({ accessToken: "eyJsecret", proxy }));
+    assert.equal(response.status, 400, JSON.stringify(proxy));
+    assert.deepEqual(JSON.parse(response.body), {
+      error: "INVALID_BODY",
+      reason: "expected {accessToken, proxy?}, the proxy a string or null",
+    });
+  }
+  assert.deepEqual(actions.tokens, [], "nothing of a refused push reaches the SDK");
 });
 
 test("a key for another account is a conflict and an unchecked one is unavailable", async () => {
@@ -92,7 +127,10 @@ test("a malformed body is refused without quoting it", async () => {
     assert.equal(response.status, 400);
   }
   const steam = await api.handle("PUT", STEAM_PATH, BEARER, '{"accessToken":"leaked-token"');
-  assert.deepEqual(JSON.parse(steam.body), { error: "INVALID_BODY", reason: "expected {accessToken}" });
+  assert.deepEqual(JSON.parse(steam.body), {
+    error: "INVALID_BODY",
+    reason: "expected {accessToken, proxy?}, the proxy a string or null",
+  });
   assert.deepEqual([actions.keys, actions.tokens], [[], []]);
 });
 
@@ -115,7 +153,7 @@ test("health is served as json and unknown routes and methods are refused", asyn
   assert.equal(health.status, 200);
   assert.equal(
     health.body,
-    '{"status":"ok","problems":[],"steamTokenExpiresAt":null,"lastHeartbeatAt":null,"version":"0.1.0","libraryVersion":"1.2.3"}',
+    '{"status":"ok","problems":[],"steamTokenExpiresAt":null,"steamProxy":"none","lastHeartbeatAt":null,"version":"0.1.0","libraryVersion":"1.2.3"}',
   );
 
   assert.equal((await api.handle("GET", "/v1/deals", BEARER, "")).status, 404);

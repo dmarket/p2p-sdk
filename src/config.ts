@@ -57,6 +57,11 @@ export class SdkConfig {
     /** `false` for a buying bot's SDK: it then creates and cancels no Steam offer, whatever DMarket leases it. */
     readonly steamWrites: boolean,
     readonly prover: ProverConfig,
+    /**
+     * `true` pins the account to a Steam proxy from start: no Steam token is held until one is pushed with its proxy,
+     * as after a restart once a proxy was held (see `PROXY_PIN_FILE`). `false` by default.
+     */
+    readonly steamProxyRequired: boolean = false,
   ) {
     this.#managementSecret = managementSecret;
   }
@@ -70,7 +75,8 @@ export class SdkConfig {
     return (
       `SdkConfig(managementSecret=<redacted>, dataDir=${this.dataDir}, listenHost=${this.listenHost}, ` +
       `listenPort=${String(this.listenPort)}, dmarketBaseUrl=${this.dmarketBaseUrl}, ` +
-      `steamWrites=${String(this.steamWrites)}, prover=${JSON.stringify(this.prover)})`
+      `steamWrites=${String(this.steamWrites)}, prover=${JSON.stringify(this.prover)}, ` +
+      `steamProxyRequired=${String(this.steamProxyRequired)})`
     );
   }
 }
@@ -93,6 +99,7 @@ export function parseConfig(text: string): SdkConfig {
     "dmarketBaseUrl",
     "steamWrites",
     "prover",
+    "steam",
   ]);
 
   const managementSecret = string(root, "managementSecret");
@@ -113,7 +120,14 @@ export function parseConfig(text: string): SdkConfig {
     string(root, "dmarketBaseUrl", defaultBaseUrl()),
     boolean(root, "steamWrites", true),
     parseProver(root.prover === undefined ? {} : object(root.prover, "prover")),
+    parseSteam(root.steam === undefined ? {} : object(root.steam, "steam")).proxyRequired,
   );
+}
+
+/** The `"steam"` object: `proxyRequired`, `false` by default. */
+function parseSteam(s: Record<string, unknown>): { proxyRequired: boolean } {
+  only(s, "steam.", ["proxyRequired"]);
+  return { proxyRequired: boolean(s, "proxyRequired", false, "steam.") };
 }
 
 function parseProver(p: Record<string, unknown>): ProverConfig {

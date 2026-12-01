@@ -8,7 +8,11 @@
 #   config.json   the SDK config (managementSecret, dataDir); mode 640, group 1000
 #   seller.env    SDK_MANAGEMENT_SECRET, DMARKET_PUBLIC_KEY, DMARKET_SECRET_KEY; mode 600
 #   steam/token   the Steam access token; replace the file to rotate it
+#   steam/proxy   the account's Steam proxy, http://user:pass@host:port: every Steam request of this account goes
+#                 through it, and the SDK never drops it once held, across restarts too (README: A proxy per account)
 #   seller.mjs    the example seller bot; swap the `bot` service for your own
+#
+# The image's HEALTHCHECK marks `sdk` unhealthy while its health is `down` (a refused key included): see `docker compose ps`.
 
 services:
   net:
@@ -16,7 +20,7 @@ services:
     restart: unless-stopped
 
   sdk:
-    image: ghcr.io/dmarket/p2p-sdk:1.0.0-beta
+    image: ghcr.io/dmarket/p2p-sdk:1.1.0-beta
     network_mode: "service:net"
     restart: unless-stopped
     mem_limit: 768m
@@ -35,6 +39,9 @@ services:
     env_file: seller.env
     environment:
       STEAM_ACCESS_TOKEN_FILE: /run/steam/token
+      # The account's Steam proxy, sent with every token push, the first after an SDK restart included. Remove this
+      # line only for an account meant to reach Steam from this host's own address.
+      STEAM_PROXY_URL_FILE: /run/steam/proxy
     volumes:
       - ./seller.mjs:/app/seller.mjs:ro
       # A directory, not the file: a bind-mounted file keeps the old token after the file is replaced.

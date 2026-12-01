@@ -12,13 +12,21 @@ import { Log } from "../log.js";
 import { SdkRuntime } from "../runtime.js";
 import { DmarketStub, PUBLIC_KEY, SECRET_KEY, steamToken, T0 } from "./dmarket-stub.js";
 import { refusedHosts } from "./offline.js";
+import { ProxyStub } from "./proxy-stub.js";
 
 export const MANAGEMENT_SECRET = "m".repeat(32);
 
 export interface Harness {
+  /** The SDK running now: `restart` replaces it. */
   readonly sdk: SdkRuntime;
   readonly stub: DmarketStub;
   readonly clock: { now: number };
+  /** The SDK's data directory, kept across `restart`. */
+  readonly dataDir: string;
+  /** A Steam proxy on loopback that tunnels nowhere. */
+  readonly steamProxy: string;
+  /** Stops the SDK and starts another on the same data directory and config, as a restart of the process does. */
+  readonly restart: () => Promise<SdkRuntime>;
   /** Every log line so far. */
   readonly lines: string[];
   readonly codes: () => string[];
@@ -29,19 +37,26 @@ export interface Harness {
 }
 
 /**
- * An SDK on a fresh data directory, a test clock at T0 and a DMarket stub on loopback, stopped after `run`. Checks
- * afterwards that nothing left the machine and that every heartbeat reported the library's version, the one DMarket
- * compares with its minimum.
+ * An SDK on a fresh data directory, a test clock at T0, a DMarket stub and a Steam proxy stub on loopback, stopped
+ * after `run`; `config` adds to its config file. Checks afterwards that nothing left the machine, that nothing was sent
+ * to Steam through the proxy, and that every heartbeat reported the library's version, the one DMarket compares with
+ * its minimum.
  */
-export async function withRuntime(run: (h: Harness) => Promise<void> | void): Promise<void> {
+export async function withRuntime(
+  run: (h: Harness) => Promise<void> | void,
+  config: Readonly<Record<string, unknown>> = {},
+): Promise<void> {
   const stub = await DmarketStub.start();
+  const proxy = await ProxyStub.start();
   const dataDir = await mkdtemp(join(tmpdir(), "p2p-sdk-runtime-"));
   const clock = { now: T0 };
   const lines: string[] = [];
-  const config = parseConfig(
-    JSON.stringify({ managementSecret: MANAGEMENT_SECRET, dataDir, dmarketBaseUrl: stub.baseUrl }),
+  const parsed = parseConfig(
+    JSON.stringify({ managementSecret: MANAGEMENT_SECRET, dataDir, dmarketBaseUrl: stub.baseUrl, ...config }),
   );
-  const sdk = new SdkRuntime(config, new Log((line) => lines.push(line), () => clock.now), { nowMs: () => clock.now });
+  const create = () =>
+    new SdkRuntime(parsed, new Log((line) => lines.push(line), () => clock.now), { nowMs: () => clock.now });
+  let sdk = create();
   const settle = async () => {
     // A push heartbeats at once in a cycle of its own, which may queue behind a file write: until two more cycles in
     // a row send DMarket as much (nothing with no heartbeat due, one each for a refused heartbeat retried every
@@ -59,9 +74,18 @@ export async function withRuntime(run: (h: Harness) => Promise<void> | void): Pr
   };
   try {
     await run({
-      sdk,
+      get sdk() {
+        return sdk;
+      },
       stub,
       clock,
+      dataDir,
+      steamProxy: proxy.url("harness-proxy-user", "harness-proxy-pass"),
+      restart: async () => {
+        await sdk.stop();
+        sdk = create();
+        return sdk;
+      },
       lines,
       codes: () => sdk.health().problems.map((it) => it.code),
       settle,
@@ -72,10 +96,12 @@ export async function withRuntime(run: (h: Harness) => Promise<void> | void): Pr
       },
     });
     assert.deepEqual(refusedHosts, [], "nothing but the stub was called");
+    assert.deepEqual(proxy.connects, [], "nothing was sent to Steam through the proxy");
     for (const version of stub.clientVersions()) assert.equal(version, headlessVersion());
   } finally {
     await sdk.stop();
     await stub.close();
+    await proxy.close();
     await rm(dataDir, { recursive: true, force: true });
   }
 }

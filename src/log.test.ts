@@ -33,13 +33,14 @@ const WARN = [
   "LinkedSteamIdUnknown",
   "SteamWriteDeferred",
   "CreateUnanswered",
+  "SteamProxyUnreachable",
   // The golden directive is a failed one.
   "DirectiveExecuted",
 ];
 
 test("each event is a line at its level with msg event and the event's own fields", () => {
   const events = fixture("lifecycle-events.golden.jsonl");
-  assert.equal(events.length, 21);
+  assert.equal(events.length, 24);
   for (const json of events) {
     const lines: string[] = [];
     logTo(lines).event(json);

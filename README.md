@@ -59,6 +59,10 @@ Steam offers and the proofs.
 - A host with Docker on `linux/amd64` or `linux/arm64`, or a Linux host for the [archive](#install-from-the-archive).
   At least 768 MB of memory per Steam account (see [Proofs](#proofs)).
 - A synchronized clock (NTP). More than a minute off DMarket's and every signed request is refused (`CLOCK_SKEW`).
+- **A Steam proxy per account, unless the account is meant to reach Steam from the host's own address:** an HTTP
+  CONNECT proxy, `http://user:pass@host:port`. Once the SDK has held a proxy for an account it never sends that
+  account's Steam traffic any other way, across restarts too (see [A proxy per account](#a-proxy-per-account)). Log
+  in to Steam and confirm in Steam Guard through the same proxy.
 
 ## Quick start
 
@@ -93,15 +97,22 @@ without cutting the other off. Nothing is published on the host.
    Under rootless Docker or user-namespace remapping, host gid 1000 is not the container's: there, give the file the
    group your remapping maps to the container's gid 1000.
 
-5. Give the example bot its credentials. Set `DMARKET_PUBLIC_KEY`, `DMARKET_SECRET_KEY` (your Trading API key pair)
-   and `STEAM_ACCESS_TOKEN` in your shell first; `seller.env` gets the secrets, `steam/token` the Steam access token:
+5. Give the example bot its credentials. Set `DMARKET_PUBLIC_KEY`, `DMARKET_SECRET_KEY` (your Trading API key pair),
+   `STEAM_ACCESS_TOKEN` and `STEAM_PROXY_URL` (the account's Steam proxy, `http://user:pass@host:port`) in your shell
+   first; `seller.env` gets the secrets, `steam/token` the Steam access token, `steam/proxy` the proxy:
 
    ```bash
    umask 077
    printf 'SDK_MANAGEMENT_SECRET=%s\nDMARKET_PUBLIC_KEY=%s\nDMARKET_SECRET_KEY=%s\n' \
      '<the generated secret>' "$DMARKET_PUBLIC_KEY" "$DMARKET_SECRET_KEY" > seller.env
    mkdir -p steam && printf '%s' "$STEAM_ACCESS_TOKEN" > steam/token
+   printf '%s' "$STEAM_PROXY_URL" > steam/proxy
    ```
+
+   The bot sends the proxy with every token push, the first one after an SDK restart included: the SDK keeps it in
+   memory only. **An account meant to reach Steam from this host's own address** skips `steam/proxy` and deletes the
+   `STEAM_PROXY_URL_FILE` line from `compose.yaml`; the bot then logs a warning at start. See
+   [A proxy per account](#a-proxy-per-account) for what the SDK refuses once a proxy is set.
 
 6. Start it:
 
@@ -109,8 +120,8 @@ without cutting the other off. Nothing is published on the host.
    docker compose up -d
    ```
 
-   The SDK logs `sdk started`. The bot logs `trading api key pushed` and `steam token pushed`, both with `status: 204`,
-   within a few seconds: until the SDK listens, the bot logs `superviseSdk failed` with `ECONNREFUSED` and retries.
+   The SDK logs `sdk started`. The bot logs `trading api key pushed` and `steam token pushed` (with `proxy: "sent"`),
+   both with `status: 204`, within a few seconds: until the SDK listens, the bot logs `superviseSdk failed` with `ECONNREFUSED` and retries.
 
 7. Check the health from the bot's side of the namespace:
 
@@ -118,7 +129,8 @@ without cutting the other off. Nothing is published on the host.
    docker compose exec bot node -e 'fetch("http://127.0.0.1:8790/v1/health", { headers: { Authorization: `Bearer ${process.env.SDK_MANAGEMENT_SECRET}` } }).then((r) => r.text()).then(console.log)'
    ```
 
-   Success looks like `"status": "ok"`, `"problems": []` and a `lastHeartbeatAt` that is not `null`. Anything else:
+   Success looks like `"status": "ok"`, `"problems": []`, `"steamProxy": "set"` and a `lastHeartbeatAt` that is not
+   `null`. Anything else:
    see [Troubleshooting](#troubleshooting).
 
 8. List an item for P2P sale through the Trading API (`POST /marketplace-api/v2/offers:batchCreate`, each offer
@@ -126,7 +138,8 @@ without cutting the other off. Nothing is published on the host.
    the Steam offer, and the bot logs `confirm this offer in Steam Guard` with the offer id. The example bot stops
    there: your own bot hands that `steamOfferId` to its Steam Guard emulator, which confirms it.
 
-To rotate the Steam token, replace `steam/token`: the bot pushes the new one on its next round. To change the
+To rotate the Steam token, replace `steam/token`, and to move the account to another proxy, `steam/proxy`: the bot
+pushes them on its next round. To change the
 config, `docker compose restart sdk`: the SDK reads it only at start, and the bot pushes both credentials to the
 new SDK by itself.
 
@@ -138,7 +151,7 @@ docker run -d --name dmarket-p2p-sdk --restart unless-stopped --memory 768m \
   -p 127.0.0.1:8790:8790 \
   -v "$PWD/config.json:/config/config.json:ro" -v dmarket-p2p-sdk-data:/data \
   -e DMARKET_SDK_CONFIG=/config/config.json \
-  ghcr.io/dmarket/p2p-sdk:1.0.0-beta
+  ghcr.io/dmarket/p2p-sdk:1.1.0-beta
 ```
 
 Never publish the port on a public interface: the API takes your Trading API key and Steam token.
@@ -153,16 +166,19 @@ your bot must do:
 2. **After every SDK restart, push both again.** The SDK keeps them in memory only, so a restarted SDK has neither:
    health shows `DMARKET_KEY_MISSING` and `STEAM_TOKEN_MISSING`. Without the key the SDK cannot heartbeat, DMarket
    counts you absent, and a deal waiting for your accept times out at your fault.
-3. **Keep the Steam token fresh.** Push a new one before `STEAM_TOKEN_EXPIRING` (under four hours left). Under 30
+3. **Send the account's [proxy](#a-proxy-per-account) with every token push**, `{"accessToken": …, "proxy": …}`. The
+   SDK keeps the proxy in memory only too; after a restart an account that has held one shows `STEAM_PROXY_MISSING`,
+   and a token pushed without its proxy is refused (`400 STEAM_PROXY_REQUIRED`).
+4. **Keep the Steam token fresh.** Push a new one before `STEAM_TOKEN_EXPIRING` (under four hours left). Under 30
    minutes the SDK creates no offer and starts no proof.
-4. **Never restart the SDK over its health.** A restart turns any problem into a missing key. Use health for alerts
+5. **Never restart the SDK over its health.** A restart turns any problem into a missing key. Use health for alerts
    and for deciding what to push; for liveness, check that the port accepts connections. No auto-heal containers.
-5. **Confirm the SDK's offers with your Steam Guard emulator.** When the feed shows `nextAction:
+6. **Confirm the SDK's offers with your Steam Guard emulator.** When the feed shows `nextAction:
    SELLER_CONFIRM_TRADE`, confirm the Steam offer `steamOfferId`, within two hours of the accept. The SDK creates the
-   offer and never confirms it.
-6. **One SDK per Steam account,** and one DMarket account per SDK. A key for another DMarket account is refused:
+   offer and never confirms it. Confirm, and log in to Steam, through the account's proxy.
+7. **One SDK per Steam account,** and one DMarket account per SDK. A key for another DMarket account is refused:
    switching accounts is a restart.
-7. **Keep the secrets out of your logs.** Do not log request bodies to the SDK. The SDK's own log shows which key and
+8. **Keep the secrets out of your logs.** Do not log request bodies to the SDK. The SDK's own log shows which key and
    account it holds (the key's `publicKey`, the Steam id), never a secret.
 
 ```
@@ -170,7 +186,8 @@ start SDK
 loop every 30–60 s:
     health = GET /v1/health
     if DMARKET_KEY_MISSING in health.problems: PUT /v1/dmarket/key
-    if STEAM_TOKEN_MISSING or STEAM_TOKEN_EXPIRED in health.problems, or the token is near expiry: PUT /v1/steam/session
+    if STEAM_TOKEN_MISSING, STEAM_PROXY_MISSING or STEAM_TOKEN_EXPIRED in health.problems, or the token is near expiry:
+        PUT /v1/steam/session {accessToken, proxy}      # proxy: every time, if the account has one
     alert on any other problem (see Troubleshooting)
     for each deal in GET /marketplace-api/v2/p2p/deals?role=SELLER&cursor=…: act on it (see Selling)
 ```
@@ -229,14 +246,65 @@ docker compose -p account-b -f account-b/compose.yaml up -d
 Every project has its own network namespace, so all of them keep port `8790`. Give each account its own management
 secret. Budget 768 MB of memory per account.
 
+### A proxy per account
+
+Without a proxy, every account on a host reaches Steam from that host's address. To give an account an address of its
+own, push its HTTP proxy with its Steam token, every time (see [Management API](#management-api)):
+
+```bash
+printf '{"accessToken":"%s","proxy":"%s"}' "$STEAM_ACCESS_TOKEN" "$STEAM_PROXY_URL" |
+  curl -sS -i -X PUT "$SDK/v1/steam/session" -H "Authorization: Bearer $SDK_SECRET" --data-binary @-
+```
+
+[`examples/seller.mjs`](examples/seller.mjs) reads the proxy from `STEAM_PROXY_URL_FILE` and sends it with every
+token push; [`examples/compose.yaml`](examples/compose.yaml) sets it.
+
+- The proxy is an HTTP CONNECT proxy, `http://user:pass@host:port` (or `http://host:port` without credentials); SOCKS
+  is not supported. Every Steam call and the Steam side of every proof go through it. DMarket's API and the notary are
+  reached directly, never through it.
+- **A proxy is optional, but once set it is never bypassed.** An account that has never had one reaches Steam
+  directly. From the first token held with a proxy, the account is pinned to one: no Steam request of it leaves this
+  host any other way, after a restart included.
+- The token and its proxy are held together; a refused push changes neither. Once the account is pinned:
+
+  | Push | Answer |
+  |---|---|
+  | `{accessToken, proxy: "<url>"}` | `204`: held; another URL replaces the held proxy |
+  | `{accessToken}`, a proxy held | `204`: a renewal, the held proxy stays |
+  | `{accessToken}`, no proxy held since start (after a restart) | `400 STEAM_PROXY_REQUIRED`: nothing is held, and nothing reaches Steam until the token comes with its proxy |
+  | `{accessToken, proxy: null}` | `400 STEAM_PROXY_LOCKED`: the proxy can be replaced, never dropped |
+
+- **Send the proxy with every push, not only the first.** The proxy URL is a secret, kept in memory only, so a
+  restarted SDK holds none. What survives the restart is the pin: the file `steam-proxy-required` in `dataDir`, which
+  holds no part of the proxy. Until the token is pushed with its proxy, health shows `STEAM_PROXY_MISSING` and
+  `"steamProxy": "none"`.
+- `"steam": {"proxyRequired": true}` in the [config](#configuration) pins an account from its first start, before
+  any proxy was pushed: a token pushed without one, or before one, is refused.
+- **To let a pinned account reach Steam directly again**, stop the SDK, delete `steam-proxy-required` from `dataDir`
+  (in the Compose setup, from the `sdk-data` volume), set `steam.proxyRequired` to `false` if it is set, and start the
+  SDK. No push can do it.
+- If the proxy cannot be reached, nothing goes to Steam: there is no fallback to this host's address. Health shows
+  `STEAM_PROXY_UNREACHABLE`; creating and cancelling offers wait, and neither is reported failed for it. It clears
+  once the proxy answers, or another proxy is pushed.
+- The proxy URL is never stored, logged or answered back. Keep it out of the config file. Health says only whether
+  one is held: `"steamProxy": "set"` or `"none"`.
+- **Log in to Steam and confirm in Steam Guard through the same proxy.** The SDK never logs in and never confirms:
+  your bot gets the token and confirms the offers. Done from this host's own address, those requests show Steam the
+  address the proxy is there to keep apart from the account.
+
+Process-wide proxy settings (`HTTPS_PROXY` and the like) are no substitute: the [proofs](#proofs) read Steam over
+connections of their own, which those settings do not cover.
+
 ## Troubleshooting
 
 `GET /v1/health` lists the open problems; each clears by itself once its cause is gone. Grouped by what to do:
 
 **Push or fix a credential:** `DMARKET_KEY_MISSING`, `DMARKET_AUTH_FAILED`, `DMARKET_KEY_ACCOUNT_CHANGED`,
-`STEAM_TOKEN_MISSING`, `STEAM_TOKEN_EXPIRED`, `STEAM_TOKEN_EXPIRING`, `STEAM_WRONG_ACCOUNT`, `STEAM_SESSION_REJECTED`.
+`STEAM_TOKEN_MISSING`, `STEAM_TOKEN_EXPIRED`, `STEAM_TOKEN_EXPIRING`, `STEAM_WRONG_ACCOUNT`, `STEAM_SESSION_REJECTED`,
+`STEAM_PROXY_MISSING` (push the token with its proxy).
 
 **Fix the host:** `CLOCK_SKEW` (sync the clock), `DMARKET_UNREACHABLE` and `STEAM_UNREACHABLE` (network),
+`STEAM_PROXY_UNREACHABLE` (the account's proxy),
 `PROVER_MEMORY_LOW` and `PROVER_KILLED` (memory).
 
 **Fix the account on DMarket:** `STEAM_NOT_LINKED`.
@@ -260,7 +328,7 @@ through Sigstore, by the CircleCI project that builds it. The **Verify** section
 [GitHub Release](https://github.com/dmarket/p2p-sdk/releases) prints these commands with the exact signer and issuer:
 
 ```bash
-cosign verify ghcr.io/dmarket/p2p-sdk:1.0.0-beta \
+cosign verify ghcr.io/dmarket/p2p-sdk:1.1.0-beta \
   --certificate-identity https://circleci.com/api/v2/projects/<project-id>/pipeline-definitions/<pipeline-definition-id> \
   --certificate-oidc-issuer https://oidc.circleci.com/org/<organization-id>
 ```
@@ -268,7 +336,7 @@ cosign verify ghcr.io/dmarket/p2p-sdk:1.0.0-beta \
 `cosign verify` prints the verified `docker-manifest-digest`. Pin the image to it, so what runs is what was verified:
 
 ```yaml
-    image: ghcr.io/dmarket/p2p-sdk:1.0.0-beta@sha256:<the verified digest>
+    image: ghcr.io/dmarket/p2p-sdk:1.1.0-beta@sha256:<the verified digest>
 ```
 
 The Linux archives come with `SHA256SUMS` and its Sigstore bundle. Verify the list, then the archive:
@@ -287,8 +355,8 @@ Each release also ships a self-contained Linux archive per architecture,
 production dependencies, nothing to install. [Verify it](#verify-what-you-run) first, then:
 
 ```bash
-sudo tar -xzf dmarket-p2p-sdk-1.0.0-beta-linux-amd64.tar.gz -C /opt
-sudo ln -sfn /opt/dmarket-p2p-sdk-1.0.0-beta-linux-amd64 /opt/dmarket-p2p-sdk
+sudo tar -xzf dmarket-p2p-sdk-1.1.0-beta-linux-amd64.tar.gz -C /opt
+sudo ln -sfn /opt/dmarket-p2p-sdk-1.1.0-beta-linux-amd64 /opt/dmarket-p2p-sdk
 /opt/dmarket-p2p-sdk/bin/dmarket-p2p-sdk /etc/dmarket-p2p-sdk/config.json
 ```
 
@@ -335,9 +403,11 @@ names the key and never quotes its value.
 | `prover.threadCount` | `2` | 1–16 prover threads per process; each adds about 12 MB to a proof's memory peak |
 | `prover.peakMemoryMb` | `640` | above 0; one proof's memory peak, for the start-up memory check |
 | `prover.assetsDir` | `null` | where the prover's files are; the tracker library's own by default |
+| `steam.proxyRequired` | `false` | `true` pins the account to a Steam proxy from start: no Steam token is held until one is pushed with its proxy (see [A proxy per account](#a-proxy-per-account)) |
 
 The config file holds the management secret: keep it readable by the SDK's user only. The data directory keeps each
-account's loop state across restarts; no credential is written there.
+account's loop state across restarts, and `steam-proxy-required` once a Steam proxy was held; no credential and no
+proxy is written there.
 
 ## Management API
 
@@ -356,12 +426,15 @@ printf '{"publicKey":"%s","secretKey":"%s"}' "$DMARKET_PUBLIC_KEY" "$DMARKET_SEC
   curl -sS -i -X PUT "$SDK/v1/dmarket/key" -H "Authorization: Bearer $SDK_SECRET" --data-binary @-
 ```
 
-Push the Steam access token: at every start, and with a fresh one before the held one expires.
+Push the Steam access token: at every start, and with a fresh one before the held one expires. With it, every time,
+the account's Steam proxy (see [A proxy per account](#a-proxy-per-account)):
 
 ```bash
-printf '{"accessToken":"%s"}' "$STEAM_ACCESS_TOKEN" |
+printf '{"accessToken":"%s","proxy":"%s"}' "$STEAM_ACCESS_TOKEN" "$STEAM_PROXY_URL" |
   curl -sS -i -X PUT "$SDK/v1/steam/session" -H "Authorization: Bearer $SDK_SECRET" --data-binary @-
 ```
+
+Only an account meant to reach Steam from this host's own address leaves `"proxy"` out.
 
 Read the health (see [Health](#health)):
 
@@ -374,8 +447,11 @@ curl -sS -i "$SDK/v1/health" -H "Authorization: Bearer $SDK_SECRET"
 | `204` | a push is held | — |
 | `200` | health, unless it is `down` | — |
 | `400` | the body is not the JSON object the route takes | `INVALID_BODY` |
-| `400` | the key pair is malformed, or DMarket refused it | `INVALID_KEY` |
+| `400` | the key pair is malformed, or DMarket refused a key that replaces the held one while a Steam token is held | `INVALID_KEY` |
 | `400` | the token is not a Steam access token the SDK will hold: neither the `web` nor the `web:community` audience, a refresh token, expired | `INVALID_TOKEN` |
+| `400` | the token push's `proxy` is a string but not an `http://[user:pass@]host:port` URL; nothing is held, the held token and proxy stay | `INVALID_PROXY` |
+| `400` | the token push has no `proxy`, the account is pinned to one, and none is held since start (after a restart): push the token with its proxy; nothing is held | `STEAM_PROXY_REQUIRED` |
+| `400` | the token push's `proxy` is `null` and the account is pinned to one: the proxy can be replaced, never dropped; nothing is held | `STEAM_PROXY_LOCKED` |
 | `401` | no bearer, or the wrong one; checked before anything else | `UNAUTHORIZED` |
 | `404` | no such route | `NOT_FOUND` |
 | `405` | a method the route does not take | `METHOD_NOT_ALLOWED` |
@@ -384,11 +460,17 @@ curl -sS -i "$SDK/v1/health" -H "Authorization: Bearer $SDK_SECRET"
 | `413` | the body is over 16 KiB | `BODY_TOO_LARGE` |
 | `500` | the request could not be handled | `INTERNAL` |
 | `503` | a key other than the held one could not be checked with DMarket; the held key stays, push again | `DMARKET_UNREACHABLE`, or `CLOCK_SKEW` when this host's clock is off |
+| `503` | the account's first proxy could not be pinned in `dataDir` (see [Configuration](#configuration)); nothing is held | `STEAM_PROXY_PIN_FAILED` |
 | `503` | health while it is `down` | — |
 
-An error answers `{"error": "<code>", "reason": "<text>"}`. No answer, error or log line carries the secret key or the
-Steam token. A request's log line records its method, route and status, never its body; a key line names the key's
-`publicKey` and a token line its Steam account, so the log shows which key and account are held.
+DMarket checks a key only when it replaces the held one and a Steam token is held. The first key, and a key pushed
+before any Steam token, is held unchecked (`204`): if DMarket refuses it, the first heartbeat once both are held
+turns health `down` with `DMARKET_AUTH_FAILED`.
+
+An error answers `{"error": "<code>", "reason": "<text>"}`. No answer, error or log line carries the secret key, the
+Steam token or the proxy. A request's log line records its method, route and status, never its body; a key line names
+the key's `publicKey` and a token line its Steam account and what the push did with the proxy (`set`, `unchanged` or
+`none`), so the log shows which key and account are held.
 
 ## Health
 
@@ -414,22 +496,24 @@ Steam token. A request's log line records its method, route and status, never it
     }
   ],
   "steamTokenExpiresAt": null,
+  "steamProxy": "none",
   "lastHeartbeatAt": null,
-  "version": "1.0.0-beta",
-  "libraryVersion": "1.1.0-beta"
+  "version": "1.1.0-beta",
+  "libraryVersion": "1.5.0-beta"
 }
 ```
 
 `status` is the worst open problem: `down` (the SDK cannot heartbeat as the account, so DMarket counts it absent;
 answered with `503`), `degraded` (it heartbeats, but some Steam work or proofs are blocked), or `ok` (no problem, or
 `info` ones only). Each problem keeps the time it was first seen in `since`, and `affectedDeals` names the deals it
-holds up, with their deadline when known. A problem clears by itself once its cause is gone.
+holds up, with their deadline when known. A problem clears by itself once its cause is gone. `steamProxy` is `set`
+while a Steam proxy is held and `none` otherwise; it never shows the proxy.
 
 | Code | Severity | What to do |
 |---|---|---|
 | `DMARKET_KEY_MISSING` | down | Push the Trading API key. |
 | `DMARKET_KEY_ACCOUNT_CHANGED` | degraded | A key for another DMarket account was refused; the held key keeps working. To switch accounts, restart the SDK and push the new key. |
-| `DMARKET_AUTH_FAILED` | down | DMarket refused the key (invalid, revoked or banned): push a valid one. |
+| `DMARKET_AUTH_FAILED` | down | DMarket refused the key (invalid, revoked or banned): push a valid one. If you did not rotate the key yourself, revoke all Trading API keys in the DMarket cabinet now (see [Security](#security)). |
 | `CLOCK_SKEW` | down | This host's clock is more than a minute off DMarket's, and every signed request is refused: sync the clock. |
 | `DMARKET_UNREACHABLE` | down | No heartbeat has come back for five minutes (network, timeouts or DMarket errors): check the network and `dmarketBaseUrl`. |
 | `STEAM_NOT_LINKED` | down | The DMarket account has no Steam account linked: link one on DMarket. |
@@ -440,6 +524,8 @@ holds up, with their deadline when known. A problem clears by itself once its ca
 | `STEAM_SESSION_REJECTED` | degraded | Steam refused the session (revoked, or logged out elsewhere): log in again and push the new token. |
 | `STEAM_RATE_LIMITED` | degraded | Steam is throttling; the SDK backs off by itself. |
 | `STEAM_UNREACHABLE` | degraded | Steam could not be read. Usually passes; check the network if it stays. |
+| `STEAM_PROXY_MISSING` | degraded | The account is pinned to a Steam proxy (it held one before a restart, or `steam.proxyRequired` is `true`) and none is held: push the token with its proxy. Until then nothing goes to Steam. |
+| `STEAM_PROXY_UNREACHABLE` | degraded | The proxy pushed with the Steam token cannot be reached, so nothing goes to Steam: creating and cancelling offers wait, and neither is reported failed for it. Fix the proxy, or push another one with the token. |
 | `SDK_UPDATE_REQUIRED` | degraded | The library is below DMarket's minimum version: update (see [Versions and updates](#versions-and-updates)). The deals in progress are still finished. |
 | `SDK_UPDATE_DUE` | info | DMarket's minimum version moves above the library's at the time in `message`: update before then. |
 | `NOTARY_UNAVAILABLE` | degraded | The notary cannot be reached or is busy; proofs back off and try again by themselves. Check the network and `prover.notaryUrl` if it stays. |
@@ -463,6 +549,10 @@ The SDK logs to stdout, one JSON object per line (`{"ts", "level", "msg", …}`)
 Every deal needs proof that Steam really showed the status the SDK reports. The SDK reads that status from Steam
 inside a TLS session that DMarket's notary attests (TLSNotary), and sends the proof with its report. A deal does not
 advance on a report without one, so a selling account needs the prover on and the memory for it.
+
+The SDK proves in multi-party computation (MPC) mode only: the prover opens the connection to Steam itself, from this
+host or through the account's [proxy](#a-proxy-per-account), and the notary takes part in the TLS session without
+reaching Steam. The SDK offers no other proof mode.
 
 Proofs run in prover processes apart from the SDK: one is started for a proof and ended after `prover.proofsPerChild`
 proofs. Measured in a container, one proof at the default two threads peaks at 510–610 MB of memory, takes 13–19 s of
@@ -493,6 +583,29 @@ attests: in TLSNotary the notary sees that session only encrypted, and the proof
 that carries the token. The token is never sent to DMarket; DMarket requests are signed with the Trading API
 key, whose secret half never leaves the SDK either.
 
+### If you receive "You have re-generated your Trading API Keys"
+
+That email means a **new** Trading API key was registered on your DMarket account and every older key, including
+the one this SDK is running with, stopped working at that moment. If you did not do it yourself, treat the account
+as compromised:
+
+1. In the DMarket cabinet, revoke all Trading API keys (Account → Trading API → *Revoke all*; it asks for your
+   password or 2FA). Do this before anything else — a key the attacker registered keeps working until you do.
+2. Change your DMarket password and sign out of every browser session.
+3. Open your Steam trade offers (`https://steamcommunity.com/my/tradeoffers/sent/`) and cancel any outgoing offer
+   you do not recognise, especially one addressed to an account calling itself "DMarket", "D market" or similar.
+   DMarket never asks you to send items to an account named DMarket; every P2P deal is a trade with the buyer.
+4. Generate a new key and push it to the SDK (`PUT /v1/dmarket/key`) only after step 1.
+
+### How the SDK behaves when the key is refused
+
+A `401` from DMarket is final for a Trading API key: the SDK cannot refresh it. The health endpoint
+(`GET /v1/health`) reports the problem `DMARKET_AUTH_FAILED` with severity `down` and answers `503` until a key that
+DMarket accepts is pushed; the log carries one `ReLoginNeeded` error line. Heartbeats back off while the key is
+refused: 30 seconds, then 1, 2, 4 and 8 minutes, then every 15 minutes. Pushing a new key, or a heartbeat that gets
+through, starts the wait over at 30 seconds. Poll `/v1/health` from your bot and page yourself on
+`DMARKET_AUTH_FAILED`, because this is exactly what a stolen or rotated key looks like from the inside.
+
 Neither credential is written to disk, logged, or returned by the API or the health output. The logs carry public keys,
 Steam ids and deal ids, never a secret.
 
@@ -507,10 +620,10 @@ Two versions matter: the SDK's own (`version`) and that of the `@dmarket/p2p-tra
 the labels `org.opencontainers.image.version` and `com.dmarket.p2p-tracker-headless.version`:
 
 ```bash
-docker inspect --format '{{ index .Config.Labels "com.dmarket.p2p-tracker-headless.version" }}' ghcr.io/dmarket/p2p-sdk:1.0.0-beta
+docker inspect --format '{{ index .Config.Labels "com.dmarket.p2p-tracker-headless.version" }}' ghcr.io/dmarket/p2p-sdk:1.1.0-beta
 ```
 
-**Image tags.** A release `X.Y.Z` is tagged `X.Y.Z`, `X.Y` and `latest`. A pre-release such as `1.0.0-beta` gets its
+**Image tags.** A release `X.Y.Z` is tagged `X.Y.Z`, `X.Y` and `latest`. A pre-release such as `1.1.0-beta` gets its
 exact tag only, never `X.Y` or `latest`: pin it by that tag, or better by the digest you
 [verified](#verify-what-you-run).
 

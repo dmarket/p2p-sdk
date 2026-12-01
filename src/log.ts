@@ -21,6 +21,10 @@ const WARN_EVENTS: ReadonlySet<string> = new Set([
   "LinkedSteamIdUnknown",
   "SteamWriteDeferred",
   "CreateUnanswered",
+  // Nothing reaches Steam while it lasts; its recovery is news only.
+  "SteamProxyUnreachable",
+  // A pinned tracker holds no proxy: nothing reaches Steam until one is pushed.
+  "SteamProxyMissing",
 ]);
 
 /**

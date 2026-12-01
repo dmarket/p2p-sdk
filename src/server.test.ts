@@ -23,6 +23,7 @@ function actions(overrides: Partial<ManagementActions> = {}): ManagementActions 
       status: "ok",
       problems: [],
       steamTokenExpiresAt: null,
+      steamProxy: "none",
       lastHeartbeatAt: null,
       version: "0.1.0",
       libraryVersion: "1.2.3",

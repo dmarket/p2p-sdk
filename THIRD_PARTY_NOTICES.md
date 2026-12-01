@@ -9,5 +9,6 @@ third-party software below, each under its own license. The image carries this f
 | [`@dmarket/p2p-tracker-headless`](https://www.npmjs.com/package/@dmarket/p2p-tracker-headless), the tracker library (exact version in `package-lock.json`) | `/app/node_modules/@dmarket/p2p-tracker-headless` | MIT |
 | The TLSNotary prover WebAssembly and its transport, shipped inside that library (`pkg/`, `transport/`, `VERSION`) | the same directory | `Apache-2.0 OR MIT`; provenance, integrity and license texts in the library's [third-party notices](https://github.com/dmarket/p2p-tracker-core/blob/main/THIRD_PARTY_NOTICES.md) |
 | [`ws`](https://www.npmjs.com/package/ws), a dependency of that library | `/app/node_modules/ws` | MIT |
+| [`undici`](https://www.npmjs.com/package/undici), a dependency of that library: the HTTP client its Steam calls go through a proxy with | `/app/node_modules/undici` | MIT |
 
 The image holds no other npm package: development dependencies are pruned before it is assembled.

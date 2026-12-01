@@ -40,6 +40,16 @@ export const PROBLEMS = {
   STEAM_RATE_LIMITED: "degraded",
   /** Steam could not be read. */
   STEAM_UNREACHABLE: "degraded",
+  /**
+   * The account reaches Steam only through a proxy (it has held one before, or the config requires one), and none is
+   * held since start: no Steam token is held without it, so nothing goes to Steam. Push the token with its proxy.
+   */
+  STEAM_PROXY_MISSING: "degraded",
+  /**
+   * The proxy pushed with the Steam token cannot be reached: nothing goes to Steam, and nothing falls back to this
+   * host's address. Offer creates and cancels wait; neither is sent or reported failed for it.
+   */
+  STEAM_PROXY_UNREACHABLE: "degraded",
   /** The library is below DMarket's minimum version. The SDK still finishes the deals it has. */
   SDK_UPDATE_REQUIRED: "degraded",
   /** DMarket has scheduled a minimum version the library is below. */
@@ -109,8 +119,11 @@ export function problemFor(failure: ProofFailure, clockSkewed = false): ProblemC
     case "steam_failed":
       if (failure.status === UNAUTHORIZED || failure.status === FORBIDDEN) return "STEAM_SESSION_REJECTED";
       return failure.status === TOO_MANY_REQUESTS ? "STEAM_RATE_LIMITED" : "STEAM_UNREACHABLE";
+    case "proxy_unreachable":
+      return "STEAM_PROXY_UNREACHABLE";
     case "prover_killed":
-      return "PROVER_KILLED";
+      // Cut by the library on purpose, to run the proof again through the account's first proxy: nothing is wrong.
+      return failure.cause === "proxy_pinned" ? null : "PROVER_KILLED";
     case "not_started":
       return null;
     case "limits_exceeded":

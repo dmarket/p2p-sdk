@@ -18,10 +18,17 @@ export type PushOutcome =
       readonly reason: string;
     };
 
+/**
+ * What a token push does with the Steam proxy: `undefined` (the push named none) keeps the held one, a URL replaces it,
+ * `null` asks for none. Once the account has held a proxy it is pinned to one, across restarts: `null` is refused, and
+ * so is `undefined` while none is held since start.
+ */
+export type SteamProxy = string | null | undefined;
+
 /** What the API acts on. Implemented by the SDK runtime. */
 export interface ManagementActions {
   putDmarketKey(publicKey: string, secretKey: string): Promise<PushOutcome>;
-  putSteamToken(accessToken: string): Promise<PushOutcome>;
+  putSteamToken(accessToken: string, proxy: SteamProxy): Promise<PushOutcome>;
   health(): Health;
 }
 
@@ -43,12 +50,16 @@ const STATUS = { held: 204, invalid: 400, conflict: 409, unavailable: 503 } as c
  *   refuses; `409 DMARKET_KEY_ACCOUNT_CHANGED` for a key of another DMarket account; `503 DMARKET_UNREACHABLE` when the
  *   key's check heartbeat does not come back, `503 CLOCK_SKEW` when it was refused while this host's clock is off
  *   DMarket's. The held key stays on every refusal.
- * - `PUT /v1/steam/session {accessToken}` → `204`; `400 INVALID_TOKEN` for a token the SDK will not hold; `409
- *   STEAM_WRONG_ACCOUNT` for a token of another Steam account (the held one stays).
+ * - `PUT /v1/steam/session {accessToken, proxy?}` → `204`; `400 INVALID_TOKEN` for a token the SDK will not hold;
+ *   `400 INVALID_PROXY` for a `proxy` that is not an `http://` URL with a host and a port; `400 STEAM_PROXY_LOCKED`
+ *   for `"proxy": null` once the account is pinned to a proxy; `400 STEAM_PROXY_REQUIRED` for no `proxy` while it is
+ *   pinned and none is held since start; `409 STEAM_WRONG_ACCOUNT` for a token of another Steam account;
+ *   `503 STEAM_PROXY_PIN_FAILED` when the pin cannot be written. The token and its proxy are held together, and a
+ *   refused push changes neither: a push with no `proxy` keeps the held one.
  * - `GET /v1/health` → `Health`: `503` while it is `down` (the SDK counts as absent to DMarket), `200` otherwise.
  *
  * Every route requires `Authorization: Bearer <managementSecret>`; anything else is `401` before the body is looked
- * at. Both pushes are write-only: no answer, error or log line carries the secret key or the Steam token.
+ * at. Both pushes are write-only: no answer, error or log line carries the secret key, the Steam token or the proxy.
  */
 export class ManagementApi {
   readonly #secret: Buffer;
@@ -88,8 +99,12 @@ export class ManagementApi {
 
   async #putSteam(body: string): Promise<ApiResponse> {
     const request = decode(body, "accessToken");
-    if (!request) return error(400, "INVALID_BODY", "expected {accessToken}");
-    return answer(await this.#actions.putSteamToken(request.accessToken));
+    const proxy = request !== null && Object.hasOwn(request, "proxy") ? request.proxy : undefined;
+    // A proxy of another type is not dropped as absent: absent keeps the held proxy, which this push did not ask for.
+    if (request === null || !(proxy === undefined || proxy === null || typeof proxy === "string")) {
+      return error(400, "INVALID_BODY", "expected {accessToken, proxy?}, the proxy a string or null");
+    }
+    return answer(await this.#actions.putSteamToken(request.accessToken, proxy));
   }
 
   /** Compares in time independent of where the two differ, so the secret cannot be guessed a byte at a time. */
@@ -106,11 +121,15 @@ function answer(outcome: PushOutcome): ApiResponse {
   return outcome.type === "held" ? { status: STATUS.held, body: "" } : error(STATUS[outcome.type], outcome.error, outcome.reason);
 }
 
+/** A push body's fields: `K` checked as strings, the rest as sent. */
+type Fields<K extends string> = Record<K, string> & Record<string, unknown>;
+
 /**
- * The body's string fields `keys`, or `null` when it is not a JSON object with each of them a string. Other keys are
- * ignored. A parse error's message can quote the body, which holds the secret being pushed: it is never surfaced.
+ * The body's own fields, or `null` when it is not a JSON object with each of `keys` a string. The other fields come
+ * back as they are, for a route to look at or ignore. A parse error's message can quote the body, which holds the
+ * secret being pushed: it is never surfaced.
  */
-function decode<K extends string>(body: string, ...keys: K[]): Record<K, string> | null {
+function decode<K extends string>(body: string, ...keys: K[]): Fields<K> | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);
@@ -119,7 +138,7 @@ function decode<K extends string>(body: string, ...keys: K[]): Record<K, string>
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
   const fields = parsed as Record<string, unknown>;
-  return keys.every((key) => typeof fields[key] === "string") ? (fields as Record<K, string>) : null;
+  return keys.every((key) => typeof fields[key] === "string") ? (fields as Fields<K>) : null;
 }
 
 function methodNotAllowed(): ApiResponse {

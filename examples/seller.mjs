@@ -11,6 +11,11 @@
 //   DMARKET_PUBLIC_KEY        Trading API public key, hex
 //   DMARKET_SECRET_KEY        Trading API secret key, hex (64 bytes, or its 32-byte seed)
 //   STEAM_ACCESS_TOKEN_FILE   a file holding the Steam access token; replace it with a fresh one to rotate the token
+//   STEAM_PROXY_URL_FILE      a file holding the account's Steam proxy, http://[user:pass@]host:port. Set it unless
+//                             the account is meant to reach Steam from this host's own address. When set, the proxy
+//                             goes with EVERY token push, the first one after an SDK restart included: the SDK keeps
+//                             the proxy in memory only. Once the SDK has held a proxy for the account it never drops
+//                             it, and after a restart it refuses the token until the proxy comes with it.
 //   SDK_URL                   default http://127.0.0.1:8790
 //   DMARKET_BASE_URL          default https://api.dmarket.com
 //   POLL_SECONDS              default 30
@@ -40,6 +45,8 @@ const DMARKET_BASE_URL = setting("DMARKET_BASE_URL", "https://api.dmarket.com").
 const PUBLIC_KEY = setting("DMARKET_PUBLIC_KEY");
 const SECRET_KEY = setting("DMARKET_SECRET_KEY");
 const TOKEN_FILE = setting("STEAM_ACCESS_TOKEN_FILE");
+const PROXY_FILE = process.env.STEAM_PROXY_URL_FILE || undefined;
+if (PROXY_FILE === undefined) log("warn", "STEAM_PROXY_URL_FILE is not set: Steam is reached from this host's address");
 const POLL_SECONDS = Number(setting("POLL_SECONDS", "30"));
 if (!Number.isFinite(POLL_SECONDS) || POLL_SECONDS < 5) {
   log("error", "POLL_SECONDS is not a number of seconds, 5 or more");
@@ -81,19 +88,64 @@ async function pushKey() {
   log(status === 204 ? "info" : "error", "trading api key pushed", { status, error: json?.error });
 }
 
-// The token file's mtime when it was last pushed with a definite answer: a refused token is not pushed again until the
-// file changes.
-let pushedTokenMtime = 0;
+// The token and proxy files' mtimes when they were last pushed with a definite answer, and when that answer was a
+// refusal: a refused push is not repeated until one of the files changes, or the SDK restarts.
+let pushedFiles = "";
+let refusedFiles = "";
 
-async function pushToken() {
-  const { mtimeMs } = await stat(TOKEN_FILE);
-  const token = (await readFile(TOKEN_FILE, "utf8")).trim();
-  const { status, json } = await sdk("PUT", "/v1/steam/session", JSON.stringify({ accessToken: token }));
-  if (status === 204 || (status >= 400 && status < 500)) pushedTokenMtime = mtimeMs;
-  log(status === 204 ? "info" : "error", "steam token pushed", { status, error: json?.error });
+// A file that cannot be read is named by its setting: no token is pushed without its proxy.
+async function mtime(name, path) {
+  try {
+    return (await stat(path)).mtimeMs;
+  } catch (error) {
+    throw Object.assign(new Error(`${name} cannot be read`), { code: `${name}: ${error.code}` });
+  }
 }
 
-const STEAM_BLOCKERS = ["STEAM_TOKEN_MISSING", "STEAM_TOKEN_EXPIRED", "STEAM_SESSION_REJECTED", "STEAM_WRONG_ACCOUNT"];
+async function filesStamp() {
+  const token = await mtime("STEAM_ACCESS_TOKEN_FILE", TOKEN_FILE);
+  const proxy = PROXY_FILE === undefined ? 0 : await mtime("STEAM_PROXY_URL_FILE", PROXY_FILE);
+  return `${token}:${proxy}`;
+}
+
+// What each refusal of a token push asks of the operator.
+const TOKEN_REFUSALS = {
+  STEAM_PROXY_REQUIRED: "the SDK reaches Steam for this account only through a proxy: set STEAM_PROXY_URL_FILE",
+  STEAM_PROXY_LOCKED: "the SDK will not drop this account's proxy: push another one, or see the README to un-pin it",
+  INVALID_PROXY: "STEAM_PROXY_URL_FILE does not hold an http://[user:pass@]host:port URL",
+};
+
+// The proxy goes with every push, a renewal included: a restarted SDK holds none, and refuses a token pushed alone
+// (STEAM_PROXY_REQUIRED) until one comes with it. With no proxy file the push names no proxy at all, never
+// "proxy": null: the SDK keeps a proxy it already holds rather than drop it.
+async function pushToken() {
+  const stamp = await filesStamp();
+  const token = (await readFile(TOKEN_FILE, "utf8")).trim();
+  const proxy = PROXY_FILE === undefined ? undefined : (await readFile(PROXY_FILE, "utf8")).trim();
+  if (proxy === "") {
+    log("error", "STEAM_PROXY_URL_FILE is empty: the token is not pushed");
+    return;
+  }
+  const { status, json } = await sdk("PUT", "/v1/steam/session", JSON.stringify({ accessToken: token, proxy }));
+  if (status === 204 || (status >= 400 && status < 500)) pushedFiles = stamp;
+  refusedFiles = status >= 400 && status < 500 ? stamp : "";
+  log(status === 204 ? "info" : "error", "steam token pushed", {
+    status,
+    error: json?.error,
+    proxy: proxy === undefined ? "not sent" : "sent",
+    hint: TOKEN_REFUSALS[json?.error],
+  });
+}
+
+// While the proxy is missing or down no offer goes out, so a deal accepted then may miss its delivery window.
+const STEAM_BLOCKERS = [
+  "STEAM_TOKEN_MISSING",
+  "STEAM_PROXY_MISSING",
+  "STEAM_TOKEN_EXPIRED",
+  "STEAM_SESSION_REJECTED",
+  "STEAM_WRONG_ACCOUNT",
+  "STEAM_PROXY_UNREACHABLE",
+];
 
 // Whether the SDK can deliver now: it heartbeats and holds a Steam token with more than 30 minutes left. An accepted
 // deal must get its Steam offer within two hours, so the bot accepts only while this holds.
@@ -106,9 +158,26 @@ async function superviseSdk() {
   const { status, json } = await sdk("GET", "/v1/health");
   const codes = new Set((json?.problems ?? []).map((p) => p.code));
   if (json?.status !== "ok") log("warn", "sdk health", { status: json?.status ?? status, problems: [...codes] });
-  if (codes.has("DMARKET_KEY_MISSING")) await pushKey();
-  const tokenChanged = (await stat(TOKEN_FILE)).mtimeMs !== pushedTokenMtime;
-  if (tokenChanged || codes.has("STEAM_TOKEN_MISSING") || codes.has("STEAM_TOKEN_EXPIRED")) await pushToken();
+  if (codes.has("DMARKET_KEY_MISSING")) {
+    // A restarted SDK: what it refused before may pass now.
+    refusedFiles = "";
+    await pushKey();
+  }
+  let stamp = null;
+  try {
+    stamp = await filesStamp();
+  } catch (error) {
+    // A missing token or proxy file is this host's problem, not the SDK's: no push, and the round goes on.
+    log("error", "steam token not pushed", { reason: error.code });
+  }
+  if (stamp !== null) {
+    // STEAM_PROXY_MISSING: the SDK restarted, and holds neither the token nor the proxy it requires for this account.
+    const tokenNeeded = ["STEAM_TOKEN_MISSING", "STEAM_PROXY_MISSING", "STEAM_TOKEN_EXPIRED"].some((c) => codes.has(c));
+    // A proxy file the SDK holds no proxy from: push, so the proxy is on before any Steam call.
+    const proxyNeeded = PROXY_FILE !== undefined && json?.steamProxy === "none";
+    const changed = stamp !== pushedFiles;
+    if (changed || ((tokenNeeded || proxyNeeded) && stamp !== refusedFiles)) await pushToken();
+  }
   const tokenMinutesLeft = (Date.parse(json?.steamTokenExpiresAt ?? "") - Date.now()) / 60_000;
   canDeliver = json?.status !== "down" && !STEAM_BLOCKERS.some((c) => codes.has(c)) && tokenMinutesLeft > 30;
 }

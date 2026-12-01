@@ -29,6 +29,12 @@ interface StateOptions {
   updateRequired?: boolean;
   updateDueTime?: number;
   deadlines?: Record<string, number>;
+  /** From T0: since when the Steam proxy cannot be reached; absent, it can. */
+  proxyDownSince?: number;
+  /** Whether the library holds a Steam proxy; none by default. */
+  proxyHeld?: boolean;
+  /** Whether the library is pinned to a Steam proxy; not by default. */
+  proxyRequired?: boolean;
 }
 
 /** What `trackerState()` gives, with a token for 24 hours and the key held unless told otherwise. */
@@ -48,6 +54,10 @@ function state(options: StateOptions = {}): TrackerState {
     updateRequired: options.updateRequired ?? false,
     updateDueTimeMs: options.updateDueTime ?? null,
     dealDeadlines: options.deadlines ?? {},
+    steamProxyUnreachable: options.proxyDownSince !== undefined,
+    steamProxyUnreachableSinceMs: options.proxyDownSince === undefined ? null : T0 + options.proxyDownSince,
+    steamProxy: options.proxyHeld === true ? "set" : "none",
+    steamProxyRequired: options.proxyRequired ?? false,
   };
 }
 
@@ -100,6 +110,31 @@ test("a fresh start reports both missing secrets and is down", () => {
   assert.equal(snapshot.status, "down");
   assert.equal(snapshot.version, "0.1.0");
   assert.equal(snapshot.libraryVersion, "1.2.3");
+});
+
+test("a pinned account with no proxy held degrades and names the tracked deals until one is pushed", () => {
+  const { health, codes } = fresh();
+  assert.equal(health.snapshot(state()).steamProxy, "none");
+  const snapshot = health.snapshot(state({ tracked: ["deal-1"], proxyRequired: true }));
+  const problem = snapshot.problems[0];
+  assert.equal(problem?.code, "STEAM_PROXY_MISSING");
+  assert.equal(problem.severity, "degraded");
+  assert.equal(
+    problem.message,
+    "this account reaches Steam only through a proxy, and none is held since start: push the Steam token with its " +
+      "proxy: PUT /v1/steam/session {accessToken, proxy}",
+  );
+  assert.deepEqual(deals(problem), ["deal-1"]);
+  assert.equal(snapshot.steamProxy, "none");
+
+  const held = state({ tracked: ["deal-1"], proxyRequired: true, proxyHeld: true });
+  assert.deepEqual(codes(held), []);
+  assert.equal(health.snapshot(held).steamProxy, "set");
+});
+
+test("an account that never had a proxy is not missing one", () => {
+  const { codes } = fresh();
+  assert.deepEqual(codes(state({ tracked: ["deal-1"] })), []);
 });
 
 test("status is the worst open severity", () => {
@@ -781,8 +816,8 @@ test("low memory is reported from start", () => {
 
 /**
  * `fixtures/health/<name>.json`, written by the Kotlin SDK's `HealthTracker` (version 1.2.3) on these inputs. Edited by
- * hand for what this SDK does on purpose: `version` is the SDK's (0.1.0), `libraryVersion` the library's (1.2.3), and the
- * update problems name the library's version.
+ * hand for what this SDK does on purpose: `version` is the SDK's (0.1.0), `libraryVersion` the library's (1.2.3), the
+ * update problems name the library's version, and `steamProxy` is added.
  */
 function assertMatchesFixture(name: string, snapshot: Health): void {
   const expected = readFileSync(join(process.cwd(), "fixtures", "health", `${name}.json`), "utf8");
@@ -865,4 +900,94 @@ test("a skewed clock with a refused key, token and proof is down as the Kotlin S
     updateRequired: true,
   });
   assertMatchesFixture("clock-skew-down", t.health.snapshot(at));
+});
+
+const proxyDown = (options: StateOptions = {}) => state({ proxyDownSince: 0, ...options });
+
+test("a proxy that cannot be reached degrades, naming the tracked deals and the creates that waited for it", () => {
+  const { event, single, health } = fresh();
+  event(cycleStarted());
+  event(ev("SteamProxyUnreachable", { dealIds: ["deal-1"] }));
+  event(deferred("create_offer", "dir-4", reasons().steamProxyUnreachable, "deal-2"));
+  event(ev("SteamReadFailed", { axis: "offers", reason: "IOException: STEAM_PROXY_UNREACHABLE" }));
+  event(cycleCompleted(1));
+  const problem = single(proxyDown({ tracked: ["deal-1"] }));
+  assert.equal(problem.code, "STEAM_PROXY_UNREACHABLE", "not throttling, an unreachable Steam or a failed create");
+  assert.equal(problem.severity, "degraded");
+  assert.deepEqual(deals(problem), ["deal-1", "deal-2"]);
+  assert.equal(health.snapshot(proxyDown()).status, "degraded");
+});
+
+test("a cancel the proxy kept back waits under the proxy, not as throttling or a failed directive", () => {
+  const { event, single } = fresh();
+  event(cycleStarted());
+  event(deferred("cancel_offer", "dir-5", reasons().steamProxyUnreachable, "deal-3"));
+  event(cycleCompleted(1));
+  const problem = single(proxyDown());
+  assert.equal(problem.code, "STEAM_PROXY_UNREACHABLE");
+  assert.deepEqual(deals(problem), ["deal-3"]);
+});
+
+test("a proxy problem lasts as long as the tracker's state says so, and its waiting creates go with it", () => {
+  const { event, codes, single } = fresh();
+  event(cycleStarted());
+  event(deferred("create_offer", "dir-4", reasons().steamProxyUnreachable, "deal-2"));
+  event(cycleCompleted(1));
+  assert.deepEqual(deals(single(proxyDown())), ["deal-2"]);
+  assert.deepEqual(codes(state()), [], "no failed create and no throttling once the proxy answers");
+  assert.deepEqual(deals(single(proxyDown())), [], "the next outage names its own deals");
+});
+
+test("a proof that could not reach the proxy names its deal under the proxy until it recovers", () => {
+  const t = fresh();
+  const failure: ProofFailure = {
+    type: "proxy_unreachable",
+    detail: "could not connect to the proxy: ECONNREFUSED",
+    summary: "the Steam proxy could not be reached",
+  };
+  proofFailedAfterOutcome(t, "deal-7", failure);
+  const open = openProblems(t, proverState({ proxyDownSince: 0 }));
+  assert.deepEqual(deals(open.get("STEAM_PROXY_UNREACHABLE")), ["deal-1", "deal-7"], "tracked, and the proof's");
+  assert.ok(!open.has("PROOF_FAILED"));
+  t.event(ev("SteamProxyRecovered"));
+  assert.ok(!openProblems(t).has("STEAM_PROXY_UNREACHABLE"));
+});
+
+test("a proof's word on the proxy ends when the tracker's state does, with no recovery event", () => {
+  const t = fresh();
+  const failure: ProofFailure = { type: "proxy_unreachable", detail: "ECONNREFUSED", summary: "proxy down" };
+  proofFailedAfterOutcome(t, "deal-7", failure);
+  assert.ok(openProblems(t, proverState({ proxyDownSince: 0 })).has("STEAM_PROXY_UNREACHABLE"));
+  assert.ok(!openProblems(t).has("STEAM_PROXY_UNREACHABLE"), "another proxy pushed, or one that answers again");
+});
+
+test("the proxy problem is dated from when it went down, and its waiting creates end with the event", () => {
+  const { event, health, advance } = fresh();
+  advance(10 * MINUTE);
+  event(deferred("create_offer", "dir-4", reasons().steamProxyUnreachable, "deal-2"));
+  const problem = health.snapshot(proxyDown({ proxyDownSince: 2 * MINUTE })).problems[0];
+  assert.equal(problem?.since, isoInstant(T0 + 2 * MINUTE));
+  event(ev("SteamProxyRecovered"));
+  assert.deepEqual(deals(health.snapshot(proxyDown()).problems[0]), [], "a later outage names its own deals");
+});
+
+test("steam reads that failed behind a dead proxy go when it answers again, by event or by the live state", () => {
+  for (const recover of ["event", "state"] as const) {
+    const { event, codes } = fresh();
+    event(cycleStarted());
+    event(ev("SteamProxyUnreachable", { dealIds: [] }));
+    event(ev("SteamReadFailed", { axis: "offers", reason: "IOException: STEAM_PROXY_UNREACHABLE" }));
+    event(cycleCompleted(1));
+    assert.deepEqual(codes(proxyDown()), ["STEAM_PROXY_UNREACHABLE"], "the read is the proxy's while it is down");
+    if (recover === "event") event(ev("SteamProxyRecovered"));
+    assert.deepEqual(codes(state()), [], `no stale STEAM_UNREACHABLE after recovery by ${recover}`);
+  }
+});
+
+test("a steam read that fails with the proxy up is still named", () => {
+  const { event, codes } = fresh();
+  event(cycleStarted());
+  event(ev("SteamReadFailed", { axis: "offers", reason: "HTTP 502" }));
+  event(cycleCompleted(1));
+  assert.deepEqual(codes(state()), ["STEAM_UNREACHABLE"]);
 });

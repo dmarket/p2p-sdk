@@ -35,4 +35,7 @@ USER node
 VOLUME /data
 EXPOSE 8790
 # The config file's path comes in DMARKET_SDK_CONFIG. The SDK handles SIGTERM itself: `docker stop` exits 0.
+# Unhealthy while GET /v1/health answers 503, i.e. while the SDK is down: no key pushed, a key DMarket refuses, a skewed
+# clock. It reads the management secret and the port from the same config file as the SDK, so no secret is in the image.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 CMD ["node", "dist/healthcheck.js"]
 ENTRYPOINT ["node", "dist/main.js"]
