@@ -9,16 +9,17 @@ import { headlessVersion } from "@dmarket/p2p-tracker-headless";
 
 import { parseConfig } from "../config.js";
 import { Log } from "../log.js";
-import { SdkRuntime } from "../runtime.js";
+import { DEFAULT_ACCOUNT } from "../account/default-account.js";
+import { AccountFactory, trackerLibrary, type SellerAccount } from "../account/account.js";
 import { DmarketStub, PUBLIC_KEY, SECRET_KEY, steamToken, T0 } from "./dmarket-stub.js";
 import { refusedHosts } from "./offline.js";
 import { ProxyStub } from "./proxy-stub.js";
 
-export const MANAGEMENT_SECRET = "m".repeat(32);
+export const MANAGEMENT_SECRET = "0123456789012345678901234567890123456789012345678901234567890123";
 
 export interface Harness {
   /** The SDK running now: `restart` replaces it. */
-  readonly sdk: SdkRuntime;
+  readonly sdk: SellerAccount;
   readonly stub: DmarketStub;
   readonly clock: { now: number };
   /** The SDK's data directory, kept across `restart`. */
@@ -26,7 +27,7 @@ export interface Harness {
   /** A Steam proxy on loopback that tunnels nowhere. */
   readonly steamProxy: string;
   /** Stops the SDK and starts another on the same data directory and config, as a restart of the process does. */
-  readonly restart: () => Promise<SdkRuntime>;
+  readonly restart: () => Promise<SellerAccount>;
   /** Every log line so far. */
   readonly lines: string[];
   readonly codes: () => string[];
@@ -55,7 +56,12 @@ export async function withRuntime(
     JSON.stringify({ managementSecret: MANAGEMENT_SECRET, dataDir, dmarketBaseUrl: stub.baseUrl, ...config }),
   );
   const create = () =>
-    new SdkRuntime(parsed, new Log((line) => lines.push(line), () => clock.now), { nowMs: () => clock.now });
+    new AccountFactory({
+      config: parsed,
+      log: new Log((line) => lines.push(line), () => clock.now),
+      library: trackerLibrary,
+      nowMs: () => clock.now,
+    }).create(DEFAULT_ACCOUNT, { startImmediately: true });
   let sdk = create();
   const settle = async () => {
     // A push heartbeats at once in a cycle of its own, which may queue behind a file write: until two more cycles in

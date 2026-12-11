@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { totalmem } from "node:os";
 import { join } from "node:path";
 
 /** A cgroup v1 limit at or above this is "no limit" (the kernel writes a page-rounded `LONG_MAX`). */
@@ -17,25 +18,31 @@ export function limitBytes(v2MemoryMax: string | null, v1LimitInBytes: string | 
   return v1 !== null && v1 < V1_UNLIMITED ? v1 : null;
 }
 
-/**
- * `true` when `limit` leaves less than one proof's `peak` beside the SDK's `used`.
- *
- * Under plain Docker an out-of-memory kill takes the prover process and the SDK lives; under Kubernetes on cgroup v2
- * the whole container goes. Only headroom protects the SDK there, so the SDK reports `PROVER_MEMORY_LOW` at start when
- * this holds.
- */
-export function isLow(limit: number | null, used: number, peak: number): boolean {
-  return limit !== null && limit - used < peak;
+/** What `readMemoryLimit` reads through: the text of a file, and the machine's memory. */
+export interface MemoryLimitReaders {
+  readText(path: string): Promise<string | null>;
+  totalMemory(): number | null;
 }
 
+const defaultReaders: MemoryLimitReaders = {
+  readText,
+  totalMemory: () => {
+    const total = totalmem();
+    return total > 0 ? total : null;
+  },
+};
+
 /**
- * This process's cgroup memory limit: v2's `memory.max`, else v1's `memory.limit_in_bytes`, under `root`. `null` with
- * no limit, or where there is no cgroup filesystem (macOS, Windows).
+ * The memory this process may use, in bytes: the container's limit (cgroup v2, then v1) if one is set, else the
+ * machine's memory. A v2 `max` or a v1 sentinel is no limit and falls through. `null` only when nothing can be read.
  */
-export async function cgroupMemoryLimit(root = "/sys/fs/cgroup"): Promise<number | null> {
-  const v2 = await readText(join(root, "memory.max"));
-  const v1 = v2 === null ? await readText(join(root, "memory", "memory.limit_in_bytes")) : null;
-  return limitBytes(v2, v1);
+export async function readMemoryLimit(readers: MemoryLimitReaders = defaultReaders): Promise<number | null> {
+  const root = "/sys/fs/cgroup";
+  const v2 = limitBytes(await readers.readText(join(root, "memory.max")), null);
+  if (v2 !== null) return v2;
+  const v1 = limitBytes(null, await readers.readText(join(root, "memory", "memory.limit_in_bytes")));
+  if (v1 !== null) return v1;
+  return readers.totalMemory();
 }
 
 /** This process's resident memory, in bytes. */

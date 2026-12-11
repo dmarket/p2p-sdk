@@ -27,13 +27,36 @@ const WARN_EVENTS: ReadonlySet<string> = new Set([
   "SteamProxyMissing",
 ]);
 
+/** A repeated account error is written at most once per account and error code in this window. */
+const REPEAT_WINDOW_MS = 60_000;
+const REDACTED = "[redacted]";
+/** A JWT-like string, and `://user:pass@` credentials of a URL. */
+const SECRET_SHAPES = [/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, /(?<=:\/\/)[^\s/?#@:]*:[^\s/?#]*@/g];
+/** A run of 64 or more hex characters: a secret key's size. */
+const HEX_RUN = /[0-9a-fA-F]{64,}/g;
+/**
+ * The fields that name a DMarket public key, 64 hex characters by nature: key lines name it, so the hex rule leaves
+ * these alone. The other two shapes still apply to them.
+ */
+const PUBLIC_KEY_FIELDS: ReadonlySet<string> = new Set(["publicKey", "heldPublicKey"]);
+
+interface RepeatEntry {
+  /** When the window of the last written line opened. */
+  readonly sinceMs: number;
+  /** Lines held back since. */
+  suppressed: number;
+}
+
 /**
  * Structured logs: one JSON object per line, `{ts, level, msg, …fields}`.
  *
- * Callers pass only what is safe to print: a public key, a Steam id, a deal id, never a secret. The tracker's events
- * and the prover's lines come from the library already free of secrets and are written as they are.
+ * Callers pass only what is safe to print: a public key, a Steam id, a deal id, never a secret. Every string of every
+ * line passes one scrub all the same: JWT-like strings, URL credentials and long hex runs are written as `[redacted]`.
  */
 export class Log {
+  /** Insertion order is window-start order: an entry is re-inserted when its window reopens, so eviction stops early. */
+  readonly #repeats = new Map<string, RepeatEntry>();
+
   constructor(
     private readonly writeLine: (line: string) => void = (line) => process.stdout.write(line + "\n"),
     private readonly nowMs: () => number = Date.now,
@@ -51,10 +74,58 @@ export class Log {
     this.write("error", msg, fields);
   }
 
+  /**
+   * An error of one account's own, with its error code. The same account and code write at most one line a minute; the
+   * line after a run held back carries how many were, as `suppressed`.
+   */
+  accountError(account: string, code: string, msg: string, fields: Fields = {}): void {
+    const held = this.#admit(account, code);
+    if (held === null) return;
+    this.write("error", msg, { account, code, ...fields, ...(held > 0 ? { suppressed: String(held) } : {}) });
+  }
+
+  /**
+   * Admits a line of this account and key, or `null` when one was written in the last minute (the repeat is counted).
+   * Otherwise opens a new window and gives the count held back in the one before.
+   */
+  #admit(account: string, key: string): number | null {
+    const now = this.nowMs();
+    const mapKey = JSON.stringify([account, key]);
+    const previous = this.#repeats.get(mapKey);
+    if (previous !== undefined && now - previous.sinceMs < REPEAT_WINDOW_MS) {
+      previous.suppressed++;
+      return null;
+    }
+    this.#evictBefore(now - REPEAT_WINDOW_MS);
+    this.#repeats.set(mapKey, { sinceMs: now, suppressed: 0 });
+    return previous?.suppressed ?? 0;
+  }
+
+  /** The account is gone: what the limiter holds for it goes too. */
+  removeAccount(account: string): void {
+    for (const key of this.#repeats.keys()) {
+      if ((JSON.parse(key) as [string, string])[0] === account) this.#repeats.delete(key);
+    }
+  }
+
+  /** How many (account, error) pairs the limiter holds. */
+  limiterSize(): number {
+    return this.#repeats.size;
+  }
+
   /** One of the tracker's events, the JSON string `onEvent` gives: `msg: "event"` and the event's own fields. */
   event(json: string): void {
     const payload = asObject(JSON.parse(json));
-    this.write(levelOf(payload), "event", payload);
+    const level = levelOf(payload);
+    // An error or warning of one account, repeated, is written once a minute; events with no account are not limited.
+    // One of one deal (or one directive) is limited with that deal's own: another deal's event is another line, and
+    // the line a person checks a deal by (CreateUnanswered, ProofFailed, …) is not held back by a neighbour's.
+    const subject = text(payload.dealId) ?? text(payload.directiveId);
+    const held =
+      level !== "info" && typeof payload.accountLabel === "string" && typeof payload.event === "string"
+        ? this.#admit(payload.accountLabel, subject === null ? payload.event : JSON.stringify([payload.event, subject]))
+        : 0;
+    if (held !== null) this.write(level, "event", { ...payload, ...(held > 0 ? { suppressed: String(held) } : {}) });
     // A trade that went through after DMarket gave up on the deal: no problem code is ever sent to DMarket, so this
     // line is the lasting record a person acts on.
     if (payload.event === "FailedCancelChecked" && payload.kind === failedCancelKinds().alreadyTraded) {
@@ -83,9 +154,29 @@ export class Log {
     this.write(level, msg, fields);
   }
 
-  private write(level: Level, msg: string, fields: Readonly<Record<string, unknown>>): void {
-    this.writeLine(JSON.stringify({ ts: isoInstant(this.nowMs()), level, msg, ...fields }));
+  #evictBefore(cutoffMs: number): void {
+    for (const [key, entry] of this.#repeats) {
+      if (entry.sinceMs > cutoffMs) break;
+      this.#repeats.delete(key);
+    }
   }
+
+  private write(level: Level, msg: string, fields: Readonly<Record<string, unknown>>): void {
+    this.writeLine(JSON.stringify(scrub({ ts: isoInstant(this.nowMs()), level, msg, ...fields })));
+  }
+}
+
+/** `value` with every string in it, however deep, free of the shapes of a secret. */
+function scrub(value: unknown, publicKey = false): unknown {
+  if (typeof value === "string") {
+    const shapes = publicKey ? SECRET_SHAPES : [...SECRET_SHAPES, HEX_RUN];
+    return shapes.reduce((text, shape) => text.replace(shape, REDACTED), value);
+  }
+  if (Array.isArray(value)) return value.map((inner) => scrub(inner));
+  if (typeof value === "object" && value !== null) {
+    return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, scrub(inner, PUBLIC_KEY_FIELDS.has(key))]));
+  }
+  return value;
 }
 
 function levelOf(event: Readonly<Record<string, unknown>>): Level {

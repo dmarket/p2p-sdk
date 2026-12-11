@@ -35,7 +35,15 @@ USER node
 VOLUME /data
 EXPOSE 8790
 # The config file's path comes in DMARKET_SDK_CONFIG. The SDK handles SIGTERM itself: `docker stop` exits 0.
-# Unhealthy while GET /v1/health answers 503, i.e. while the SDK is down: no key pushed, a key DMarket refuses, a skewed
-# clock. It reads the management secret and the port from the same config file as the SDK, so no secret is in the image.
+# Unhealthy only while GET /v2/live does not answer 200, i.e. while the process is not serving: an account that is down
+# or none pushed yet does not make it so. It reads the port and the socket path from the same config file as the SDK
+# and sends no secret, so none is in the image.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 CMD ["node", "dist/healthcheck.js"]
-ENTRYPOINT ["node", "dist/main.js"]
+# The process holds every pushed secret in memory, so nothing may copy it out: no core dump (`ulimit -c 0`, the hard
+# limit too, before Node starts), no inspector opened by SIGUSR1 (`--disable-sigusr1`), and a JavaScript heap capped
+# at 1 GiB so a runaway heap ends the process at once instead of growing into the memory the provers need. Measured at
+# 400 accounts and 200 live deals over 25 hours, the heap after garbage collection held at 107-110 MB and the resident
+# size at 266-279 MB: the cap is about ten times the working heap. The prover
+# processes are started with their own flags and do not inherit these. `exec` keeps Node as the process that gets
+# SIGTERM; the config path, when given, is passed on.
+ENTRYPOINT ["/bin/sh", "-c", "ulimit -c 0 && exec node --disable-sigusr1 --max-old-space-size=1024 dist/main.js \"$@\"", "dmarket-p2p-sdk"]

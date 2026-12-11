@@ -1,10 +1,6 @@
-import { MANAGEMENT_SECRET, withRuntime } from "./test-support/runtime-harness.js";
+import { MANAGEMENT_SECRET, withRuntime } from "../test-support/runtime-harness.js";
 
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 
 import {
@@ -15,8 +11,7 @@ import {
   steamProxyRequiredCode,
 } from "@dmarket/p2p-tracker-headless";
 
-import { HEALTH_PATH, ManagementApi, type PushOutcome } from "./api.js";
-import { parseConfig } from "./config.js";
+import type { PushOutcome } from "../api.js";
 import {
   OTHER_PUBLIC_KEY,
   OTHER_SECRET_KEY,
@@ -27,13 +22,12 @@ import {
   steamToken,
   T0,
   tokenPayload,
-} from "./test-support/dmarket-stub.js";
-import { ProxyStub } from "./test-support/proxy-stub.js";
-import { Log } from "./log.js";
-import { PROXY_PIN_FILE, proxyPinPath } from "./proxy-pin.js";
-import { proverOptions, proxyShaped, SdkRuntime, steamProxyRefusal } from "./runtime.js";
-import { isoInstant } from "./time.js";
-import { sdkVersion } from "./version.js";
+} from "../test-support/dmarket-stub.js";
+import { ProxyStub } from "../test-support/proxy-stub.js";
+import { isoInstant } from "../time.js";
+import { sdkVersion } from "../version.js";
+import { proxyShaped, steamProxyRefusal } from "./account.js";
+
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -47,11 +41,7 @@ const LOCKED = invalid(
   "STEAM_PROXY_LOCKED",
   "this account reaches Steam only through a proxy: it can be replaced with another, not dropped; nothing was held",
 );
-const REQUIRED = invalid(
-  "STEAM_PROXY_REQUIRED",
-  "this account reaches Steam only through a proxy, and none is held since start: push the token with its proxy; " +
-    "nothing was held",
-);
+const REQUIRED = invalid("STEAM_PROXY_REQUIRED", "a Steam proxy is required: push the token with its proxy; nothing was held");
 const HELD: PushOutcome = { type: "held" };
 
 test("a token push passes its proxy on, logs only what it did with it, and refuses a malformed one", () =>
@@ -88,8 +78,8 @@ test("a token push passes its proxy on, logs only what it did with it, and refus
     }
   }));
 
-test("an account that never set a proxy reaches Steam as before: a bare push and null are held, nothing is pinned", () =>
-  withRuntime(async ({ sdk, dataDir, lines, codes, settle }) => {
+test("an account that never set a proxy reaches Steam as before: a bare push and null are held, nothing is pinned on disk", () =>
+  withRuntime(async ({ sdk, lines, codes, settle }) => {
     await sdk.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
     assert.deepEqual(await sdk.putSteamToken(steamToken()), HELD);
     assert.deepEqual(await sdk.putSteamToken(steamToken(), null), HELD);
@@ -97,150 +87,38 @@ test("an account that never set a proxy reaches Steam as before: a bare push and
     assert.deepEqual(heldProxies(lines), ["unchanged", "none"]);
     assert.deepEqual(codes(), []);
     assert.equal(sdk.health().steamProxy, "none");
-    assert.ok(!existsSync(proxyPinPath(dataDir)), "no pin");
   }));
 
-test("the first proxy held pins the account: null is refused, a bare push keeps it, another proxy replaces it", () =>
-  withRuntime(async ({ sdk, dataDir, lines, codes, settle, steamProxy }) => {
+test("the first proxy held locks the account: null is refused, a bare push keeps it, another proxy replaces it", () =>
+  withRuntime(async ({ sdk, lines, codes, settle, steamProxy }) => {
     await sdk.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
     assert.equal(sdk.health().steamProxy, "none");
     assert.deepEqual(await sdk.putSteamToken(steamToken(), steamProxy), HELD);
     assert.equal(sdk.health().steamProxy, "set");
-    const pin = await readFile(proxyPinPath(dataDir), "utf8");
-    for (const part of [steamProxy, "harness-proxy-user", "harness-proxy-pass", "127.0.0.1"]) {
-      assert.ok(!pin.includes(part), `the pin holds the proxy: ${pin}`);
-    }
-
     assert.deepEqual(await sdk.putSteamToken(steamToken(), null), LOCKED);
     assert.deepEqual(await sdk.putSteamToken(steamToken()), HELD);
     assert.deepEqual(await sdk.putSteamToken(steamToken(), steamProxy.replace("harness-proxy-pass", "rotated")), HELD);
     await settle();
     assert.deepEqual(heldProxies(lines), ["set", "unchanged", "set"]);
-    assert.equal(lines.filter((line) => msg(line) === "steam proxy pinned").length, 1, "once, when the pin is written");
     assert.equal(lines.filter((line) => msg(line) === "steam proxy drop refused").length, 1);
     assert.deepEqual(codes(), []);
     assert.equal(sdk.health().steamProxy, "set");
   }));
 
-test("after a restart a pinned account holds no token until one is pushed with its proxy", () =>
-  withRuntime(async ({ sdk: first, restart, lines, codes, settle, steamProxy }) => {
-    await first.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
-    assert.deepEqual(await first.putSteamToken(steamToken(), steamProxy), HELD);
-    await settle();
-
-    const sdk = await restart();
-    const after = lines.length;
-    assert.deepEqual(await sdk.putDmarketKey(PUBLIC_KEY, SECRET_KEY), HELD);
-    await settle();
-    assert.deepEqual(codes(), ["STEAM_TOKEN_MISSING", "STEAM_PROXY_MISSING"]);
-    assert.equal(sdk.health().steamProxy, "none");
-    assert.equal(sdk.health().status, "degraded");
-    assert.deepEqual(await sdk.putSteamToken(steamToken()), REQUIRED);
-    assert.deepEqual(await sdk.putSteamToken(steamToken(), null), LOCKED);
-    await settle();
-    assert.deepEqual(heldProxies(lines.slice(after)), [], "no token reached the library without its proxy");
-    assert.deepEqual(codes(), ["STEAM_TOKEN_MISSING", "STEAM_PROXY_MISSING"], "the refusals changed nothing");
-
-    assert.deepEqual(await sdk.putSteamToken(steamToken(), steamProxy), HELD);
-    await settle();
-    assert.deepEqual(codes(), []);
-    assert.equal(sdk.health().steamProxy, "set");
-    assert.deepEqual(await sdk.putSteamToken(steamToken()), HELD, "a renewal keeps it");
-    assert.ok(lines.some((line) => line.includes('"msg":"steam proxy required"') && line.includes('"by":"dataDir"')));
-  }));
-
-test("steam.proxyRequired pins an account that never held a proxy", () =>
+test("steam.proxyRequired refuses a token without a proxy until one comes with it", () =>
   withRuntime(
-    async ({ sdk, dataDir, lines, codes, settle, steamProxy }) => {
-      assert.ok(lines.some((line) => line.includes('"msg":"steam proxy required"') && line.includes('"by":"config"')));
+    async ({ sdk, codes, settle, steamProxy }) => {
       await sdk.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
       assert.deepEqual(await sdk.putSteamToken(steamToken()), REQUIRED);
-      assert.deepEqual(await sdk.putSteamToken(steamToken(), null), LOCKED);
+      assert.deepEqual(await sdk.putSteamToken(steamToken(), null), REQUIRED);
       await settle();
       assert.deepEqual(codes(), ["STEAM_TOKEN_MISSING", "STEAM_PROXY_MISSING"]);
       assert.deepEqual(await sdk.putSteamToken(steamToken(), steamProxy), HELD);
-      assert.ok(existsSync(proxyPinPath(dataDir)), "the pin is written as for any account");
-      assert.equal(lines.filter((line) => msg(line) === "steam proxy pinned").length, 1);
       await settle();
       assert.deepEqual(codes(), []);
     },
     { steam: { proxyRequired: true } },
   ));
-
-test("deleting the pin lets the account reach Steam directly again after a restart", () =>
-  withRuntime(async ({ sdk: first, restart, dataDir, codes, settle, steamProxy }) => {
-    await first.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
-    assert.deepEqual(await first.putSteamToken(steamToken(), steamProxy), HELD);
-    await settle();
-    await rm(join(dataDir, PROXY_PIN_FILE));
-
-    const sdk = await restart();
-    await sdk.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
-    assert.deepEqual(await sdk.putSteamToken(steamToken()), HELD);
-    await settle();
-    assert.deepEqual(codes(), []);
-    assert.equal(sdk.health().steamProxy, "none");
-  }));
-
-test("a proxy the library does not hold pins nothing, and leaves a pin it did not write", () =>
-  withRuntime(async ({ sdk, restart, dataDir, steamProxy }) => {
-    await sdk.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
-    assert.equal((await sdk.putSteamToken(steamToken(), steamProxy.replace("http:", "socks5:"))).type, "invalid");
-    assert.deepEqual(
-      await sdk.putSteamToken(steamToken({ aud: ["web", "renew"] }), steamProxy),
-      invalid("INVALID_TOKEN", "a refresh token is never accepted"),
-    );
-    assert.ok(!existsSync(proxyPinPath(dataDir)), "no pin");
-    assert.equal(sdk.health().steamProxy, "none");
-    assert.deepEqual(await sdk.putSteamToken(steamToken(), null), HELD, "still not pinned");
-
-    await writeFile(proxyPinPath(dataDir), "pinned by hand\n");
-    const pinned = await restart();
-    await pinned.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
-    assert.equal((await pinned.putSteamToken(steamToken({ aud: ["web", "renew"] }), steamProxy)).type, "invalid");
-    assert.equal(await readFile(proxyPinPath(dataDir), "utf8"), "pinned by hand\n");
-    assert.deepEqual(await pinned.putSteamToken(steamToken()), REQUIRED);
-  }));
-
-test("pushes go in turn: a bare push or null racing the first proxy never reaches the library ahead of it", () =>
-  withRuntime(async ({ sdk, restart, lines, settle, steamProxy }) => {
-    await sdk.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
-    await settle();
-    // Never pinned: `null` sent with the first proxy would drop it, were it not decided after the proxy is held.
-    const [proxied, drop] = await Promise.all([sdk.putSteamToken(steamToken(), steamProxy), sdk.putSteamToken(steamToken(), null)]);
-    assert.deepEqual([proxied, drop], [HELD, LOCKED]);
-
-    const pinned = await restart();
-    const after = lines.length;
-    await pinned.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
-    const answers = await Promise.all([
-      pinned.putSteamToken(steamToken()),
-      pinned.putSteamToken(steamToken(), steamProxy),
-      pinned.putSteamToken(steamToken()),
-    ]);
-    assert.deepEqual(answers, [REQUIRED, HELD, HELD], "refused before the proxy, a renewal after it");
-    assert.deepEqual(heldProxies(lines.slice(after)), ["set", "unchanged"]);
-  }));
-
-test("a proxy the library held stays pinned though the push fails after it, and later pushes still go", () =>
-  withRuntime(async ({ sdk, restart, dataDir, bind, steamProxy }) => {
-    await bind();
-    assert.deepEqual(
-      await sdk.putSteamToken(steamToken({ sub: OTHER_STEAM_ID }), steamProxy),
-      conflict("STEAM_WRONG_ACCOUNT", `the token is for ${OTHER_STEAM_ID}, not ${STEAM_ID}`),
-    );
-    assert.ok(!existsSync(proxyPinPath(dataDir)), "a token for another account pins nothing");
-
-    // The library holds this token and its proxy; the SDK's own line about it then fails on an expiry past year 9999.
-    await assert.rejects(sdk.putSteamToken(steamToken({ expiresAtMs: 1e16 }), steamProxy), RangeError);
-    assert.ok(existsSync(proxyPinPath(dataDir)), "the proxy is held, so the pin stays");
-    assert.deepEqual(await sdk.putSteamToken(steamToken(), null), LOCKED, "a push after one that threw is decided");
-    assert.deepEqual(await sdk.putSteamToken(steamToken()), HELD);
-
-    const restarted = await restart();
-    await restarted.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
-    assert.deepEqual(await restarted.putSteamToken(steamToken()), REQUIRED);
-  }));
 
 test("the library's own refusals of a push for its proxy answer as the sdk's, and nothing else does", () => {
   const coded = (code: string) => Object.assign(new Error("refused"), { code });
@@ -255,19 +133,7 @@ test("the library's own refusals of a push for its proxy answer as the sdk's, an
   assert.equal(steamProxyRefusal({ code: steamProxyLockedCode() }), null, "only an Error");
 });
 
-test("a pinned start sets the library's own pin: health reads it from the library", () =>
-  withRuntime(
-    async ({ sdk, settle, lines }) => {
-      await sdk.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
-      await settle();
-      // STEAM_PROXY_MISSING comes from the library's state alone: without requireSteamProxy it would not be named.
-      assert.ok(sdk.health().problems.some((it) => it.code === "STEAM_PROXY_MISSING"));
-      assert.ok(lines.some((line) => line.includes('"event":"SteamProxyMissing"')), "the library says so too");
-    },
-    { steam: { proxyRequired: true } },
-  ));
-
-test("a proxy is checked for its shape as the library checks it, before any pin is written", () => {
+test("a proxy is checked for its shape as the library checks it, before the library is asked", () => {
   // Each as tracker-headless 1.5.0-beta answers it.
   const taken = [
     "http://h:80",
@@ -301,71 +167,6 @@ test("a proxy is checked for its shape as the library checks it, before any pin 
   for (const proxy of refused) assert.ok(!proxyShaped(proxy), proxy);
 });
 
-test("a malformed proxy answers as malformed though dataDir cannot be written", { skip: process.getuid?.() === 0 }, () =>
-  withRuntime(async ({ sdk, dataDir }) => {
-    await sdk.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
-    await chmod(dataDir, 0o500);
-    try {
-      assert.deepEqual(
-        await sdk.putSteamToken(steamToken(), "http://u:p@127.0.0.1"),
-        invalid("INVALID_PROXY", "the proxy must be an http://[user:pass@]host:port URL; nothing was held"),
-      );
-    } finally {
-      await chmod(dataDir, 0o700);
-    }
-  }));
-
-test("a pin that cannot be written refuses the proxy, and the push holds nothing", { skip: process.getuid?.() === 0 }, () =>
-  withRuntime(async ({ sdk, dataDir, lines, steamProxy }) => {
-    await sdk.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
-    await chmod(dataDir, 0o500);
-    try {
-      assert.deepEqual(await sdk.putSteamToken(steamToken(), steamProxy), {
-        type: "unavailable",
-        error: "STEAM_PROXY_PIN_FAILED",
-        reason: "the account's proxy pin could not be written to dataDir; nothing was held",
-      });
-    } finally {
-      await chmod(dataDir, 0o700);
-    }
-    assert.deepEqual(heldProxies(lines), []);
-    assert.equal(sdk.health().steamProxy, "none");
-    const failed = lines.find((line) => msg(line) === "steam proxy pin not written");
-    assert.ok(failed?.includes('"code":"EACCES"'), failed);
-  }));
-
-test("a push with a proxy to a stopped tracker fails as it would without one, not as a malformed proxy", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "p2p-sdk-stopped-"));
-  try {
-    const config = parseConfig(
-      JSON.stringify({ managementSecret: MANAGEMENT_SECRET, dataDir, dmarketBaseUrl: "http://127.0.0.1:9" }),
-    );
-    const sdk = new SdkRuntime(config, new Log(() => undefined), { nowMs: () => T0 });
-    await sdk.stop();
-    await assert.rejects(sdk.putSteamToken(steamToken(), "http://u:p@127.0.0.1:3128"));
-    await assert.rejects(sdk.putSteamToken(steamToken()));
-  } finally {
-    await rm(dataDir, { recursive: true, force: true });
-  }
-});
-
-test("a push cut by a stop after its pin was written takes the pin with it", async () => {
-  const dataDir = await mkdtemp(join(tmpdir(), "p2p-sdk-stopping-"));
-  try {
-    const config = parseConfig(
-      JSON.stringify({ managementSecret: MANAGEMENT_SECRET, dataDir, dmarketBaseUrl: "http://127.0.0.1:9" }),
-    );
-    const sdk = new SdkRuntime(config, new Log(() => undefined), { nowMs: () => T0 });
-    const push = sdk.putSteamToken(steamToken(), "http://u:p@127.0.0.1:3128");
-    // Past the push's first look at the tracker, and inside the pin's write: the stop lands before the library's push.
-    await new Promise((resolve) => setImmediate(resolve));
-    await sdk.stop();
-    await assert.rejects(push, (e: unknown) => e instanceof Error && !e.message.includes("trackerState"));
-    assert.ok(!existsSync(proxyPinPath(dataDir)), "the library held no proxy, so no pin");
-  } finally {
-    await rm(dataDir, { recursive: true, force: true });
-  }
-});
 test("a key push answers held or invalid without quoting the secret", () =>
   withRuntime(async ({ sdk }) => {
     const answers = [
@@ -447,7 +248,7 @@ test("a key for another account is a conflict until a key is held", () =>
       conflict(
         "DMARKET_KEY_ACCOUNT_CHANGED",
         `the key's account links Steam account ${OTHER_STEAM_ID}, not ${STEAM_ID}; the held key stays: ` +
-          "switching accounts takes a restart",
+          "the account id already holds another account, which must be removed first",
       ),
     );
     const health = sdk.health();
@@ -462,6 +263,7 @@ test("a key for another account is a conflict until a key is held", () =>
       ts: isoInstant(T0),
       level: "warn",
       msg: "dmarket key for another account refused",
+      account: "default",
       publicKey: OTHER_PUBLIC_KEY,
       heldPublicKey: PUBLIC_KEY,
       linkedSteamId: STEAM_ID,
@@ -613,36 +415,7 @@ test("the log records every push and no secret reaches it or health", () =>
     }
   }));
 
-test("the config's prover becomes the tracker's prover option, and none when it is off", () => {
-  const prover = (p: Record<string, unknown>) =>
-    proverOptions(parseConfig(JSON.stringify({ managementSecret: MANAGEMENT_SECRET, dataDir: "/data", prover: p })).prover);
-  assert.deepEqual(prover({}), { maxConcurrency: 1, proofsPerChild: 1, threadCount: 2 });
-  assert.deepEqual(prover({ maxConcurrency: 2, proofsPerChild: 5, threadCount: 8, assetsDir: "/prover" }), {
-    maxConcurrency: 2,
-    proofsPerChild: 5,
-    threadCount: 8,
-    assetsDir: "/prover",
-  });
-  assert.equal(prover({ enabled: false, assetsDir: "/prover" }), undefined);
-});
-
-test("low prover memory is a health problem in MiB and a warning with the bytes", () =>
-  withRuntime(({ sdk, lines, codes }) => {
-    const mib = 1024 * 1024;
-    sdk.proverMemoryLow(512 * mib, 100 * mib);
-    assert.ok(codes().includes("PROVER_MEMORY_LOW"));
-    assert.equal(
-      sdk.health().problems.find((it) => it.code === "PROVER_MEMORY_LOW")?.message,
-      "the memory limit is 512 MiB and the SDK uses 100 MiB: one proof needs up to 640 MiB beside it",
-    );
-    const line = JSON.parse(lines.at(-1) ?? "{}") as Record<string, unknown>;
-    assert.deepEqual(
-      { level: line.level, msg: line.msg, limitBytes: line.limitBytes, usedBytes: line.usedBytes },
-      { level: "warn", msg: "prover memory low", limitBytes: "536870912", usedBytes: "104857600" },
-    );
-  }));
-
-test("a held key DMarket refuses with 401 is down with auth failed, and health answers 503", () =>
+test("a held key DMarket refuses with 401 is down with auth failed", () =>
   withRuntime(async ({ sdk, stub, settle }) => {
     stub.heartbeat = { status: 401 };
     await sdk.putDmarketKey(PUBLIC_KEY, SECRET_KEY);
@@ -653,12 +426,4 @@ test("a held key DMarket refuses with 401 is down with auth failed, and health a
     assert.equal(health.status, "down");
     const problem = health.problems.find((it) => it.code === "DMARKET_AUTH_FAILED");
     assert.ok(problem?.message.includes("revoke all Trading API keys"), JSON.stringify(health.problems));
-
-    const answer = await new ManagementApi(MANAGEMENT_SECRET, sdk).handle(
-      "GET",
-      HEALTH_PATH,
-      `Bearer ${MANAGEMENT_SECRET}`,
-      "",
-    );
-    assert.equal(answer.status, 503);
   }));

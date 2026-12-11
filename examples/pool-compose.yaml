@@ -1,0 +1,55 @@
+# A pool of Steam accounts: one SDK and the push service that keeps it supplied.
+#
+# The push service reaches the SDK only over the SDK's Unix socket, on a directory both mount, and has no network of
+# its own. The SDK's TCP listener stays on its own loopback. Nothing is published on the host: never add `ports:` to
+# `sdk` (Docker publishes past the host's firewall), and see the README's "Running a pool" before reaching the SDK
+# from another host.
+#
+# Next to this file:
+#   config.json         the SDK config (management secrets, socketPath, dataDir, pool and prover); mode 640, group 1000
+#   sdk-run/            the socket's directory: mkdir sdk-run && sudo chown 1000:1000 sdk-run && chmod 770 sdk-run
+#   pool/pool.json      every account's credentials, the push service's source of truth; mode 600, owner 1000
+#   pool/write-secret   one of config.json's management.writeSecrets; mode 600, owner 1000
+#   pool-operator.mjs   the example push service; swap the `pool-operator` service for your own
+#
+# The SDK image is pinned by digest: replace <digest> with the release's digest from its GitHub Release, after
+# `cosign verify` on it (README: Verify what you run). Never run it by tag alone. Size `mem_limit` from the
+# README's sizing formula: it holds the SDK and `prover.poolSize` proofs at their peak.
+
+services:
+  sdk:
+    image: ghcr.io/dmarket/p2p-sdk:2.0.0-beta@sha256:<digest>
+    restart: unless-stopped
+    mem_limit: <from the README's sizing formula>
+    # No core dump may copy the pushed credentials out of the process.
+    ulimits:
+      core: 0
+    environment:
+      DMARKET_SDK_CONFIG: /config/config.json
+    volumes:
+      - ./config.json:/config/config.json:ro
+      - sdk-data:/data
+      - ./sdk-run:/run/sdk
+
+  pool-operator:
+    image: node:22-alpine
+    command: ["node", "/app/pool-operator.mjs"]
+    user: node
+    depends_on: [sdk]
+    restart: unless-stopped
+    # The socket is its one way out: it needs no network.
+    network_mode: none
+    ulimits:
+      core: 0
+    environment:
+      SDK_SOCKET: /run/sdk/sdk.sock
+      SDK_WRITE_SECRET_FILE: /run/pool/write-secret
+      POOL_FILE: /run/pool/pool.json
+    volumes:
+      - ./pool-operator.mjs:/app/pool-operator.mjs:ro
+      # A directory, not the files: a bind-mounted file keeps its old content after the file is replaced.
+      - ./pool:/run/pool:ro
+      - ./sdk-run:/run/sdk
+
+volumes:
+  sdk-data:

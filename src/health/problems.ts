@@ -87,6 +87,10 @@ export const PROBLEMS = {
    * hands after DMarket gave up on the deal. A person has to look at the deal. Named for a day after it was last seen.
    */
   OFFER_ACCEPTED_AFTER_CANCEL: "degraded",
+  /** The account's cycle has made no progress for five minutes; the other accounts are not affected. */
+  CYCLE_STALLED: "degraded",
+  /** The account's last cycle threw an unexpected error; the next cycle that ends normally clears it. */
+  CYCLE_FAILED: "degraded",
 } as const satisfies Record<string, Severity>;
 
 export type ProblemCode = keyof typeof PROBLEMS;

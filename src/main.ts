@@ -3,20 +3,20 @@ import { readFile } from "node:fs/promises";
 
 import { headlessVersion } from "@dmarket/p2p-tracker-headless";
 
-import { ManagementApi } from "./api.js";
+import { startApp, type App } from "./app.js";
 import { ConfigError, parseConfig, type SdkConfig } from "./config.js";
 import { Log } from "./log.js";
-import { cgroupMemoryLimit, isLow, residentBytes } from "./memory.js";
-import { proverOptions, SdkRuntime } from "./runtime.js";
-import { ManagementServer } from "./server.js";
+import { installProcessGuards } from "./process-guards.js";
+import { StartupError } from "./startup-checks.js";
 import { sdkVersion } from "./version.js";
 
 /**
  * The process: `dmarket-p2p-sdk <config.json>`, or the path in `DMARKET_SDK_CONFIG`.
  *
- * Reads the config, checks the container's memory for the prover, starts the management API and then the tracker,
- * which waits for the bot's pushes before it heartbeats. Exits 2 on a config it cannot use, and 0 on SIGTERM or
- * SIGINT.
+ * Reads the config once, runs the start checks, builds the one prover pool and the empty pool of Seller accounts, and
+ * serves the management API; no account exists until a push. Exits 2 on a config or a start it refuses, naming the key
+ * and never its value; 1 on an uncaught exception; 0 on SIGTERM or SIGINT once every tracker is stopped and the prover
+ * pool closed. SIGHUP re-reads the Management secrets only.
  */
 async function main(): Promise<void> {
   const log = new Log();
@@ -31,31 +31,39 @@ async function main(): Promise<void> {
     process.exitCode = 2;
     return;
   }
-  const runtime = createRuntime(config, log);
-  if (config.prover.enabled) {
-    const limit = await cgroupMemoryLimit();
-    const used = residentBytes();
-    if (limit !== null && isLow(limit, used, config.prover.peakMemoryMb * 1024 * 1024)) {
-      runtime.proverMemoryLow(limit, used);
-    }
+  installProcessGuards(log);
+
+  // The handlers are in place before anything listens: a signal during the start ends it, as one after it does.
+  let app: App | null = null;
+  let stopping = false;
+  const shutdown = () => {
+    if (stopping) return;
+    stopping = true;
+    log.info("sdk stopping");
+    // Before the start is over nothing is held but the lock's lease, which lapses, and a pool with no prover yet.
+    if (app === null) process.exit(0);
+    void app.close().finally(() => process.exit(0));
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+  process.on("SIGHUP", () => {
+    void app?.reloadSecrets(path);
+  });
+
+  try {
+    app = await startApp({ config, log });
+  } catch (e) {
+    if (!(e instanceof StartupError)) throw e;
+    // A StartupError names the key or the directory, never a value.
+    log.error("start refused", { reason: e.message });
+    process.exit(2);
   }
-  const server = new ManagementServer(new ManagementApi(config.managementSecret, runtime), log);
-  await server.listen(config.listenHost, config.listenPort);
-  runtime.start();
   log.info("sdk started", {
     version: sdkVersion(),
     libraryVersion: headlessVersion(),
     listen: `${config.listenHost}:${String(config.listenPort)}`,
+    ...(config.socketPath === null ? {} : { socket: config.socketPath }),
   });
-
-  const shutdown = () => {
-    log.info("sdk stopping");
-    server.close();
-    // Ends every prover process too.
-    void runtime.stop().finally(() => process.exit(0));
-  };
-  process.once("SIGTERM", shutdown);
-  process.once("SIGINT", shutdown);
 }
 
 /** The parsed config, or `null` after logging why not. */
@@ -73,22 +81,6 @@ async function readConfig(path: string, log: Log): Promise<SdkConfig | null> {
     // A ConfigError names the field and never its value; anything else may quote the file, secret included.
     log.error("config is invalid", { path, reason: e instanceof ConfigError ? e.message : null });
     return null;
-  }
-}
-
-/** The runtime with the config's prover, or without one when the prover's files are not there. */
-function createRuntime(config: SdkConfig, log: Log): SdkRuntime {
-  const prover = proverOptions(config.prover);
-  if (prover === undefined) return new SdkRuntime(config, log);
-  try {
-    return new SdkRuntime(config, log, { prover });
-  } catch (e) {
-    if (!(e instanceof Error) || !e.message.startsWith("prover files not found")) throw e;
-    log.error("prover files not found: no proofs will be made", {
-      assetsDir: config.prover.assetsDir,
-      reason: e.message,
-    });
-    return new SdkRuntime(config, log);
   }
 }
 

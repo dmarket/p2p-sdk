@@ -1,3 +1,4 @@
+import { DEFAULT_ACCOUNT } from "../account/default-account.js";
 import {
   directiveActions,
   failedCancelKinds,
@@ -109,13 +110,26 @@ export class HealthTracker {
   private readonly proverFailures = new Map<string, ProofFailure>();
   private readonly classifiedProofs = new Set<string>();
   private proverMemory: string | null = null;
+  private cycleFailed = false;
   private readonly since = new Map<ProblemCode, number>();
 
   constructor(
     private readonly nowMs: () => number = Date.now,
     private readonly version: string = sdkVersion(),
     private readonly libraryVersion: string = headlessVersion(),
+    /** The account's id: `default`, the 1.x account, is told the `/v1` routes in a problem's hint; any other `/v2`'s. */
+    private readonly accountId: string = DEFAULT_ACCOUNT,
   ) {}
+
+  /** Where a part of this account is pushed, for a problem's hint: the 1.x route for `default`, the pool's otherwise. */
+  private pushHint(part: "dmarketKey" | "steam"): string {
+    if (this.accountId === DEFAULT_ACCOUNT) {
+      return part === "dmarketKey" ? "PUT /v1/dmarket/key" : "PUT /v1/steam/session {accessToken, proxy}";
+    }
+    return part === "dmarketKey"
+      ? `PATCH /v2/accounts/${this.accountId} {dmarketKey}`
+      : `PATCH /v2/accounts/${this.accountId} {steam: {accessToken, proxy}}`;
+  }
 
   /** One of the tracker's events, the JSON string `onEvent` gives. */
   onEvent(json: string): void {
@@ -183,7 +197,11 @@ export class HealthTracker {
           this.throttledDeals.add(deal);
         }
         break;
+      case "CycleFailed":
+        this.cycleFailed = true;
+        break;
       case "CycleCompleted":
+        this.cycleFailed = false;
         if (!this.readFailedThisCycle) this.steamRead = null;
         if (!this.throttledThisCycle) this.throttledDeals.clear();
         if (!this.tokenHeldThisCycle) this.tokenHeldDeals.clear();
@@ -253,6 +271,27 @@ export class HealthTracker {
     else if (code !== null) this.proverFailures.set(dealId, failure);
   }
 
+  /**
+   * Drops the per-deal proof entries of every deal the tracker no longer tracks: `proofFailures`, `proverFailures` and
+   * `classifiedProofs` would otherwise grow with each deal that failed a proof, whether or not health is ever read.
+   */
+  prune(trackedDealIds: Iterable<string>): void {
+    const tracked = new Set(trackedDealIds);
+    const untracked = (deal: string) => !tracked.has(deal);
+    for (const deal of this.proofFailures.keys()) if (untracked(deal)) this.proofFailures.delete(deal);
+    for (const deal of this.proverFailures.keys()) if (untracked(deal)) this.proverFailures.delete(deal);
+    for (const deal of this.classifiedProofs) if (untracked(deal)) this.classifiedProofs.delete(deal);
+  }
+
+  /** The deals each per-deal proof map holds now. */
+  dealEntries(): { proofFailures: string[]; proverFailures: string[]; classifiedProofs: string[] } {
+    return {
+      proofFailures: [...this.proofFailures.keys()],
+      proverFailures: [...this.proverFailures.keys()],
+      classifiedProofs: [...this.classifiedProofs],
+    };
+  }
+
   /** The Steam proxy answers again: what its outage held back or failed is its, and goes. */
   private proxyBack(): void {
     this.proxyWasDown = false;
@@ -295,7 +334,7 @@ export class HealthTracker {
       open.set(code, { message, deals: [...deals] });
     };
 
-    if (!state.hasTradingApiKey) raise("DMARKET_KEY_MISSING", "push the Trading API key: PUT /v1/dmarket/key", tracked);
+    if (!state.hasTradingApiKey) raise("DMARKET_KEY_MISSING", `push the Trading API key: ${this.pushHint("dmarketKey")}`, tracked);
     if (this.refusedKey) {
       const [linked, theirs] = this.refusedKey;
       const named = theirs === null ? "links no Steam account" : `links ${theirs}`;
@@ -341,7 +380,7 @@ export class HealthTracker {
       raise(
         "STEAM_PROXY_MISSING",
         "this account reaches Steam only through a proxy, and none is held since start: push the Steam token with " +
-          "its proxy: PUT /v1/steam/session {accessToken, proxy}",
+          `its proxy: ${this.pushHint("steam")}`,
         tracked,
       );
     }
@@ -385,6 +424,7 @@ export class HealthTracker {
     if (this.throttledDeals.size > 0) {
       raise("STEAM_RATE_LIMITED", "Steam offer creation is cooling down", this.throttledDeals);
     }
+    if (this.cycleFailed) raise("CYCLE_FAILED", "the account's last cycle threw an unexpected error");
     this.raiseDealProblems(state, now, open, raise);
     return this.health(state, now, open);
   }

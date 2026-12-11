@@ -58,6 +58,11 @@ function state(options: StateOptions = {}): TrackerState {
     steamProxyUnreachableSinceMs: options.proxyDownSince === undefined ? null : T0 + options.proxyDownSince,
     steamProxy: options.proxyHeld === true ? "set" : "none",
     steamProxyRequired: options.proxyRequired ?? false,
+    accountLabel: "default",
+    cycleStartedAtMs: null,
+    lastCycleEndedAtMs: null,
+    nextCycleDueAtMs: null,
+    proofs: [],
   };
 }
 
@@ -110,6 +115,17 @@ test("a fresh start reports both missing secrets and is down", () => {
   assert.equal(snapshot.status, "down");
   assert.equal(snapshot.version, "0.1.0");
   assert.equal(snapshot.libraryVersion, "1.2.3");
+});
+
+test("a pool account's hints name its /v2 route, the 1.x account default's its /v1 route", () => {
+  const pooled = new HealthTracker(() => T0, "0.1.0", "1.2.3", "bot-7");
+  const noKey = pooled.snapshot(state({ hasKey: false })).problems.find((p) => p.code === "DMARKET_KEY_MISSING");
+  assert.equal(noKey?.message, "push the Trading API key: PATCH /v2/accounts/bot-7 {dmarketKey}");
+  const pinned = pooled.snapshot(state({ proxyRequired: true })).problems.find((p) => p.code === "STEAM_PROXY_MISSING");
+  assert.match(pinned?.message ?? "", /push the Steam token with its proxy: PATCH \/v2\/accounts\/bot-7 \{steam: \{accessToken, proxy\}\}$/);
+  const legacy = new HealthTracker(() => T0, "0.1.0", "1.2.3", "default");
+  const legacyNoKey = legacy.snapshot(state({ hasKey: false })).problems.find((p) => p.code === "DMARKET_KEY_MISSING");
+  assert.equal(legacyNoKey?.message, "push the Trading API key: PUT /v1/dmarket/key");
 });
 
 test("a pinned account with no proxy held degrades and names the tracked deals until one is pushed", () => {
@@ -990,4 +1006,32 @@ test("a steam read that fails with the proxy up is still named", () => {
   event(ev("SteamReadFailed", { axis: "offers", reason: "HTTP 502" }));
   event(cycleCompleted(1));
   assert.deepEqual(codes(state()), ["STEAM_UNREACHABLE"]);
+});
+
+// ---- the per-deal maps hold only tracked deals, with no health read in between ----
+
+test("proofFailures, proverFailures and classifiedProofs are pruned by the tracked deals without a health read", () => {
+  const t = fresh();
+  t.health.proofOutcome({ dealId: "deal-1", failure: goldenFailure("upgrade_refused", { status: 503 }) });
+  t.health.proofOutcome({ dealId: "deal-2", failure: goldenFailure("upgrade_refused", { status: 503 }) });
+  t.event(proofFailed("deal-3", "HostedProofException: boom"));
+  t.health.prune(["deal-2"]);
+  const held = t.health.dealEntries();
+  for (const ids of [held.proofFailures, held.proverFailures, held.classifiedProofs]) {
+    assert.ok(ids.every((id) => id === "deal-2"), `left over: ${ids.join(",")}`);
+  }
+  assert.deepEqual(held.classifiedProofs, ["deal-2"]);
+  t.health.prune([]);
+  assert.deepEqual(t.health.dealEntries(), { proofFailures: [], proverFailures: [], classifiedProofs: [] });
+});
+
+test("a thrown cycle shows CYCLE_FAILED on the account and the next normally ended cycle clears it", () => {
+  const t = fresh();
+  t.event(cycleStarted());
+  t.event(ev("CycleFailed", { reason: "boom" }));
+  assert.ok(t.codes().includes("CYCLE_FAILED"));
+  assert.equal(t.single().severity, "degraded");
+  t.event(cycleStarted());
+  t.event(cycleCompleted());
+  assert.ok(!t.codes().includes("CYCLE_FAILED"));
 });

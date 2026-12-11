@@ -9,10 +9,15 @@
 #   seller.env    SDK_MANAGEMENT_SECRET, DMARKET_PUBLIC_KEY, DMARKET_SECRET_KEY; mode 600
 #   steam/token   the Steam access token; replace the file to rotate it
 #   steam/proxy   the account's Steam proxy, http://user:pass@host:port: every Steam request of this account goes
-#                 through it, and the SDK never drops it once held, across restarts too (README: A proxy per account)
+#                 through it, and the SDK keeps it in memory only, so the bot sends it with every token push
+#                 (README: A proxy per account)
 #   seller.mjs    the example seller bot; swap the `bot` service for your own
 #
-# The image's HEALTHCHECK marks `sdk` unhealthy while its health is `down` (a refused key included): see `docker compose ps`.
+# The image is pinned by digest: replace <digest> with the release's digest from its GitHub Release, after
+# `cosign verify` on it (README: Verify what you run). Never run it by tag alone.
+#
+# The image's HEALTHCHECK says only whether the SDK answers: an SDK whose account is down stays healthy. Watch the
+# account's health (`GET /v1/health`) for that, as the bot does.
 
 services:
   net:
@@ -20,10 +25,14 @@ services:
     restart: unless-stopped
 
   sdk:
-    image: ghcr.io/dmarket/p2p-sdk:1.1.0-beta
+    image: ghcr.io/dmarket/p2p-sdk:2.0.0-beta@sha256:<digest>
     network_mode: "service:net"
     restart: unless-stopped
-    mem_limit: 768m
+    # One account at one proof slot: idle + 700 MB + the 1 GB uptime reserve (README: Sizing the machine).
+    mem_limit: 2g
+    # No core dump may copy the pushed credentials out of the process.
+    ulimits:
+      core: 0
     environment:
       DMARKET_SDK_CONFIG: /config/config.json
     volumes:
