@@ -94,6 +94,7 @@ function fakeLibrary() {
         linkedSteamId: STEAM_ID,
         readySinceMs: null,
         trackedDealIds: [],
+        trackedDeals: [],
         clockOffsetMs: null,
         clockSkewed: false,
         steamNotLinked: false,

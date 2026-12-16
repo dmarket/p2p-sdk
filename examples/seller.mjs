@@ -111,14 +111,14 @@ async function filesStamp() {
 
 // What each refusal of a token push asks of the operator.
 const TOKEN_REFUSALS = {
-  STEAM_PROXY_REQUIRED: "the SDK's config sets steam.proxyRequired: set STEAM_PROXY_URL_FILE",
+  STEAM_PROXY_REQUIRED: "the SDK requires a proxy for this account: set STEAM_PROXY_URL_FILE",
   STEAM_PROXY_LOCKED: "the SDK will not drop this account's proxy while it runs: push another one",
   INVALID_PROXY: "STEAM_PROXY_URL_FILE does not hold an http://[user:pass@]host:port URL",
 };
 
 // The proxy goes with every push, a renewal included: a restarted SDK holds none, and a token pushed alone would reach
-// Steam from this host's address (or be refused, STEAM_PROXY_REQUIRED, under steam.proxyRequired). With no proxy file the push names no proxy at all, never
-// "proxy": null: the SDK keeps a proxy it already holds rather than drop it.
+// Steam from this host's address (or be refused, STEAM_PROXY_REQUIRED, where the SDK requires a proxy). With no proxy
+// file the push names no proxy at all, never "proxy": null: the SDK keeps a proxy it already holds rather than drop it.
 async function pushToken() {
   const stamp = await filesStamp();
   const token = (await readFile(TOKEN_FILE, "utf8")).trim();
@@ -172,7 +172,7 @@ async function superviseSdk() {
     log("error", "steam token not pushed", { reason: error.code });
   }
   if (stamp !== null) {
-    // STEAM_PROXY_MISSING: steam.proxyRequired is set and the SDK holds no proxy for this account, as after a restart.
+    // STEAM_PROXY_MISSING: the SDK requires a proxy for this account and holds none, as after a restart.
     const tokenNeeded = ["STEAM_TOKEN_MISSING", "STEAM_PROXY_MISSING", "STEAM_TOKEN_EXPIRED"].some((c) => codes.has(c));
     // A proxy file the SDK holds no proxy from: push, so the proxy is on before any Steam call.
     const proxyNeeded = PROXY_FILE !== undefined && json?.steamProxy === "none";

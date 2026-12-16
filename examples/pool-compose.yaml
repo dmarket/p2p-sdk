@@ -18,7 +18,7 @@
 
 services:
   sdk:
-    image: ghcr.io/dmarket/p2p-sdk:2.0.0-beta@sha256:<digest>
+    image: ghcr.io/dmarket/p2p-sdk:2.0.1-beta@sha256:<digest>
     restart: unless-stopped
     mem_limit: <from the README's sizing formula>
     # No core dump may copy the pushed credentials out of the process.

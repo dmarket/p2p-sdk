@@ -154,7 +154,7 @@ chmod 770 sdk-run`), add `"management": {"writeSecrets": ["<the generated secret
 docker run -d --name dmarket-p2p-sdk --restart unless-stopped --memory 2g --ulimit core=0 \
   -v "$PWD/config.json:/config/config.json:ro" -v dmarket-p2p-sdk-data:/data -v "$PWD/sdk-run:/run/sdk" \
   -e DMARKET_SDK_CONFIG=/config/config.json \
-  ghcr.io/dmarket/p2p-sdk:2.0.0-beta@sha256:<digest>
+  ghcr.io/dmarket/p2p-sdk:2.0.1-beta@sha256:<digest>
 ```
 
 The bot, running as a user in group 1000, calls `sdk-run/sdk.sock`. A bot that speaks only TCP needs the SDK on
@@ -174,7 +174,8 @@ your bot must do:
    counts you absent, and a deal waiting for your accept times out at your fault.
 3. **Send the account's [proxy](#a-proxy-per-account) with every token push**, `{"accessToken": …, "proxy": …}`. The
    SDK keeps the proxy in memory only too: after a restart it holds none, and a token pushed without it reaches Steam
-   from this host's address (or is refused, `400 STEAM_PROXY_REQUIRED`, with `steam.proxyRequired`).
+   from this host's address (or is refused, `400 STEAM_PROXY_REQUIRED`, with `steam.proxyRequired` or 1.x's pin file
+   on the account `default`).
 4. **Keep the Steam token fresh.** Push a new one before `STEAM_TOKEN_EXPIRING` (under four hours left). Under 30
    minutes the SDK creates no offer and starts no proof.
 5. **Never restart the SDK over its health.** A restart turns any problem into a missing key. Use health for alerts
@@ -284,13 +285,13 @@ token push; [`examples/compose.yaml`](examples/compose.yaml) sets it.
   |---|---|
   | `{accessToken, proxy: "<url>"}` | held; another URL replaces the held proxy |
   | `{accessToken}`, a proxy held | held: a renewal, the held proxy stays |
-  | `{accessToken}`, no proxy held | held, reaching Steam from this host's address; with `steam.proxyRequired`, `STEAM_PROXY_REQUIRED` and nothing is held |
+  | `{accessToken}`, no proxy held | held, reaching Steam from this host's address; with `steam.proxyRequired` (or 1.x's pin file, on the account `default`), `STEAM_PROXY_REQUIRED` and nothing is held |
   | `{accessToken, proxy: null}`, a proxy held | `STEAM_PROXY_LOCKED`: the proxy can be replaced, never dropped |
   | `{proxy: "<url>"}` with no token (`/v2` only) | replaces the held proxy; `STEAM_TOKEN_REQUIRED` while the account holds no token |
 
 - **Send the proxy with every push, not only the first.** The proxy URL is a secret, kept in memory only, and nothing
   about it survives a restart: a restarted SDK holds none, and a token pushed alone then reaches Steam from this host's
-  address. Health shows `"steamProxy": "none"` until the token comes with its proxy.
+  address (or is refused, where a proxy is required). Health shows `"steamProxy": "none"` until the token comes with its proxy.
 - **`"steam": {"proxyRequired": true}`** in the [config](#configuration) makes every account of the process refuse a
   token without a proxy while none is held, and show `STEAM_PROXY_MISSING` meanwhile. Set it when every account has a
   proxy, a pool's above all; it is `false` by default.
@@ -422,7 +423,7 @@ closes the connection. A request with a body sends `Content-Type: application/js
 | `GET /v2/accounts` | read | The held accounts in Account id order, `limit` 1–1000 (100 by default): `items[].accountId`, `status`, `publicKey`, `steamId`, `hasNext`, `nextCursor`. |
 | `GET /v2/accounts/{accountId}` | read | One account's health; `404 ACCOUNT_NOT_FOUND` when it is not held. |
 | `POST /v2/push` | write | `{"accounts": [1 to 1000 accounts]}`, body up to 4 MiB: adds and updates accounts, never removes one. |
-| `PATCH /v2/accounts/{accountId}` | write | One account's parts, body up to 16 KiB; answered like one result of a push. |
+| `PATCH /v2/accounts/{accountId}` | write | One account's parts, body up to 16 KiB; answered like one result of a push. A new Account id makes the account, as a push does: `POOL_FULL` applies. |
 | `DELETE /v2/accounts/{accountId}` | write | Removes the account (see [Removing an account](#removing-an-account)). |
 
 A push applies each account in request order, and each part (`dmarketKey`, `steam`, `steamWrites`) on its own. It
@@ -456,8 +457,19 @@ answers `200` whenever the body is a batch, with one result per account, in the 
 - Every new or changed key is checked with DMarket before it is held, at most 16 at once.
 - A new account starts its first cycle at a random moment within 90 seconds of the push, so a full pool does not
   heartbeat all at once.
+- `refusal: null` does not mean the account is held. A new account is made only when at least one of its parts is
+  `accepted`: when every part is refused, each says why and no account is made (`GET /v2/accounts/{accountId}` answers
+  `404`). Check the parts, not only `refusal`.
+- The parts are judged one by one. A refused key (`INVALID_KEY`) is not a refusal for the account's identity, so a new
+  account whose token is accepted is made without a key: it shows `DMARKET_KEY_MISSING` and takes a slot of the pool.
+  A key pushed to it later for a DMarket account that links another Steam account is refused
+  `DMARKET_KEY_ACCOUNT_CHANGED`: remove the account (`DELETE`) and push it again.
 - One push runs at a time: a second one is answered `429 PUSH_IN_PROGRESS` with `Retry-After`, before its body is
-  read.
+  read. `PATCH /v2/accounts/{accountId}` is never answered `429`: it runs beside a push. Pushes, PATCHes and removals that
+  name the same Account id run one after another, and those of other ids run side by side; a batch push takes its
+  accounts' turns in Account id order, so a later request for an id the batch has not reached yet may run first. A new
+  account takes its slot, Steam account and key at once, before it is checked: a request beside it may be refused
+  `POOL_FULL`, `STEAM_ACCOUNT_HELD` or `DMARKET_ACCOUNT_HELD` for an account that is then not made. Push it again.
 
 The `/v1` routes of [Management API](#management-api) stay: they are the account `default` of the same process, so a
 1.x bot works unchanged next to, or instead of, a push service.
@@ -474,11 +486,17 @@ process answers `200`. A problem open on half the held accounts or more is also 
 | `MEMORY_LIMIT_UNKNOWN` | info | No memory limit can be read, so it cannot be checked. |
 | `PROOF_BACKLOG` | degraded | Proofs queue longer than some deals can wait; `affectedDeals` names them. Raise `prover.poolSize` if it repeats. |
 | `SCHEDULING_LAG` | degraded | The whole process is slow (event-loop lag p99 over 100 ms): give it CPU, or split the pool. |
-| `RATE_LIMITED_POOL` | degraded | DMarket answered too many requests with `429`: every account's requests wait it out. |
+| `RATE_LIMITED_POOL` | degraded | DMarket answered too many requests with `429`: every account's requests wait it out (see [The rate guard](#the-rate-guard)). |
 | `NOTARY_UNAVAILABLE` | degraded | The notary cannot be reached or is busy; proofs back off. |
-| `ACCOUNTS_WITHOUT_STEAM_PROXY` | info | Two or more accounts hold a Steam token and no Steam proxy, so they reach Steam from this host's one address. |
 | `PROCESS_PROXY_IGNORED` | info | A process-wide proxy variable is set; the SDK ignores it (see [A proxy per account](#a-proxy-per-account)). |
 | `MANAGEMENT_NOT_LOCAL` | degraded | The TCP listener is on a non-loopback address (see [Transport](#transport)). |
+
+One more pool problem, `scope: "pool"`, is raised from the accounts at any share of the pool:
+`ACCOUNTS_WITHOUT_STEAM_PROXY` (info), with `accountsAffected`: two or more accounts hold a Steam token and no Steam
+proxy, so they reach Steam from this host's one address.
+
+The process's problems never appear in an account's health (`GET /v2/accounts/{accountId}`, `accounts[]`): only
+`GET /v1/health` repeats `PROVER_MEMORY_LOW` for the account `default`, as 1.x showed it.
 
 An account's own problems are those of [Health](#health) (`CYCLE_FAILED` among them), plus `CYCLE_STALLED`
 (degraded): its loop has made no progress for five minutes.
@@ -486,6 +504,72 @@ An account's own problems are those of [Health](#health) (`CYCLE_FAILED` among t
 **Liveness is not health.** The image's `HEALTHCHECK` asks `GET /v2/live`: a container is unhealthy only while the
 process does not answer. One with no account yet is healthy, and so is one whose every account is `down`. Alert on Pool
 health, never restart the SDK over it: a restart drops every credential until the push service pushes them again.
+
+#### Pool health fields
+
+`GET /v2/health` answers these fields; a time is an ISO 8601 instant in UTC, or `null` when it is not known.
+
+| Field | Type | |
+|---|---|---|
+| `alive` | `true` | Always. |
+| `configured` | boolean | A push has been accepted since the process started (see [The push service](#the-push-service)). |
+| `accountsHeld`, `accountsWithProblems`, `poolSizeLimit` | number | Accounts held, those with an open problem, and `pool.maxAccounts`. |
+| `version`, `libraryVersion` | string | The SDK's and the tracker library's versions. |
+| `proofPool` | object | `size` (`prover.poolSize`), `running`, `queued` (numbers), and `atRisk`: the deals predicted to miss their deadline, as pool `affectedDeals`. |
+| `schedulingLagP99Ms` | number | The event loop's lag, p99, in milliseconds. |
+| `memory` | object | `limitBytes` (number or `null` when none can be read), `residentBytes`, `proverBudgetBytes` (`prover.peakMemoryMb` × `prover.poolSize`, 0 with the prover off), `missingBytes` (how far the limit falls short of `residentBytes` plus `proverBudgetBytes`; 0 when it does not). |
+| `security` | object | Counts over the last ten minutes: `proxyReplacements10m`, `forcedRemovals10m`, `unauthorized10m`. |
+| `problems[]` | object | `code`, `severity`, `scope` (`process` or `pool`), `since`, `message`, `accountsAffected` (number, `null` for a process problem), `affectedDeals`. |
+| `accounts[]` | object | The accounts with a problem, or every one with `?accounts=all`, in Account id order: `accountId`, `status`, `publicKey`, `steamId`, `steamWrites`, `steamTokenExpiresAt`, `steamProxy`, `lastHeartbeatAt`, `problems[]` (as on [Health](#health)), `proofs[]`. |
+
+`proofs[]` lists the account's proof requests in the proof pool:
+
+| Field | Type | |
+|---|---|---|
+| `dealId` | string | The deal the proof is for. |
+| `kind` | `status` or `hold_expiry` | A proof of the deal's status, or the one due when its trade hold ends. |
+| `state` | `queued`, `proving` or `failing` | Waiting for a slot, holding one, or failed and waiting to be tried again. |
+| `deadline` | time or `null` | When the deal is due; a request with none is ordered last and never at risk. |
+| `position` | number or `null` | Its 1-based place while `queued`. |
+| `predictedFinishAt` | time or `null` | From the requests ahead and recent proof durations; `null` until a proof has finished since the start. |
+| `atRisk` | boolean | Predicted to end too close to its deadline. |
+
+`affectedDeals` of an account problem is
+`[{"dealId": string, "deadline": time or null, "steamOfferId": string or null, "transactionId": string or null}]`.
+DMarket reuses a deal id when a buyer buys the same offer again, and some problems outlive their deal
+(`STEAM_CANCEL_PENDING`, `DIRECTIVE_FAILED`, `OFFER_ACCEPTED_AFTER_CANCEL`): `steamOfferId` names the Steam offer of the
+attempt a problem is about, and `transactionId` its deal record, as DMarket tracked it when the problem's event came or
+tracks it now; either is `null` when unknown. `deadline` is the tracked attempt's only. A problem whose event named no
+offer, for a deal DMarket did not track then, is shown under the attempt it tracks now. Of a pool problem, and in
+`proofPool.atRisk`, an element is `{"accountId", "dealId", "deadline"}`. For example, on `GET /v1/health`:
+
+```json
+{
+  "code": "STEAM_CANCEL_PENDING",
+  "severity": "degraded",
+  "since": "2026-06-16T12:00:00Z",
+  "message": "DMarket asks to cancel a Steam offer: with a usable Steam token held, it runs when DMarket issues it again, which it has not for over 35 minutes: the offer can be cancelled by hand on Steam",
+  "affectedDeals": [
+    { "dealId": "deal-1", "deadline": null, "steamOfferId": "5512345678", "transactionId": null },
+    { "dealId": "deal-2", "deadline": null, "steamOfferId": "5512345679", "transactionId": null }
+  ]
+}
+```
+
+#### The rate guard
+
+One rate guard holds the DMarket requests of every account of the process. It counts DMarket's `429` answers over a
+sliding 10 seconds. While that count and the requests in flight together reach 40, no new request starts. Above 20
+answers in the window, every account's requests are held until the longest `Retry-After` among them (10 s for an
+answer without one); Pool health shows `RATE_LIMITED_POOL` while they are. Each account also backs off by itself after
+a `429`: the `Retry-After`, or 30 s doubling with each `429` in a row up to 10 minutes, whichever is longer, plus up to a
+quarter more at random.
+
+DMarket counts its request limits per account (per Trading API key), not per address, so a pool's accounts do not
+share them. Its edge also watches `429` answers per IP address: many of them from one address in a short time block
+that address from all of DMarket for about 10 minutes, longer than DMarket waits before it counts an account offline,
+so every account of the pool goes offline at once. The rate guard keeps one process well below that. It knows nothing
+of another process or client behind the same address, whose `429` answers count too: run one SDK per IP address.
 
 ### Removing an account
 
@@ -502,24 +586,25 @@ or the push service pushes it back.
 ### Sizing the machine
 
 ```
-container memory limit ≥ idle + prover.poolSize × 700 MB + 1 GB
+container memory limit ≥ idle + prover.poolSize × prover.peakMemoryMb + 1 GB
 ```
 
 - **idle**: the SDK holding the pool and heartbeating, no proof running. Measured 352.5 MB resident for 400 accounts
   after an hour (Linux container, Node 22.23.4, 2026-12-09); 105.7 MB for three accounts in a test environment. It
   grows with the number of accounts, not with proofs.
-- **700 MB**: one proof's budget. One prover process peaked at 597.9 MB (the kernel's high-water mark, a test
-  environment, 2026-12-09, 15 proofs). Proofs run in prover processes beside the SDK, `prover.poolSize` at most at once, whatever
-  the pool's size; at pool size 4 the whole container peaked at 2 159.9 MB over a 105.7 MB idle, under the
-  2 905.7 MB the formula allows.
+- **`prover.peakMemoryMb`**: one proof's budget, 700 MB by default. One prover process peaked at 597.9 MB (the kernel's
+  high-water mark, a test environment, 2026-12-09, 15 proofs). Proofs run in prover processes beside the SDK,
+  `prover.poolSize` at most at once, whatever the pool's size; at pool size 4 the whole container peaked at 2 159.9 MB
+  over a 105.7 MB idle, under the 3 929.7 MB the formula allows.
 - **1 GB**: the reserve for 30 days of uptime: at a growth of up to 30 MB a day, a month needs at most 900 MB more than
   the first hour.
-- **Growth**, measured on the 2.0.0-beta build: over the first 14 hours of a 72-hour run at 400 accounts and 200 live
-  deals (Linux container, Node 22.23.4, 2026-12-10), from the hour all 200 deals were live the heap after garbage
-  collection held at 109–110 MB with no growth trend, and the hourly minima of resident memory stayed within 258–269 MB,
-  rising about 11 MB a day by a linear fit: inside the 30 MB a day.
+- **Growth**, measured on the 2.0.0-beta build over a 26-hour run at 400 accounts and 200 live deals, with the pool
+  pushed again, Steam proxies rotated and the notary down for a while (Linux container, Node 22.23.4, 2026-12-11/12):
+  from hour 6 to hour 26 the hourly minima of resident memory fell by about 15 MB a day and the heap after garbage
+  collection by about 1.9 MB a day, both by a linear fit, and resident memory ended at 224 MB. No growth, well inside
+  the 30 MB a day.
 
-For 400 accounts:
+For 400 accounts, at the default `prover.peakMemoryMb`:
 
 | `prover.poolSize` | idle | proofs | uptime reserve | container limit at least |
 |---|---|---|---|---|
@@ -539,7 +624,7 @@ The SDK checks part of this: its resident memory, read again on every health rea
 accounts, without the uptime reserve. With `prover.enabled: false` no proof slot is counted. `PROVER_MEMORY_LOW` means
 the limit falls short of that by `memory.missingBytes`; `MEMORY_LIMIT_UNKNOWN` means no limit could be read, so nothing
 was checked. `memory` in Pool health has the figures (`proverBudgetBytes` is the slots' share). More proof slots finish
-proofs sooner and cost 700 MB each; more accounts cost only idle memory.
+proofs sooner and cost `prover.peakMemoryMb` each; more accounts cost only idle memory.
 
 Every account's DMarket requests leave from the SDK's own host, not through the account's Steam proxy, which carries
 only that account's Steam traffic. A per-address limit on that path (your firewall, NAT gateway or egress filter)
@@ -605,7 +690,9 @@ From 1.x, from another pool, or to another machine, one Steam account must never
   while a live process holds it; nothing checks across machines.
 - **Copy a `dataDir` only from a stopped process.** It holds each account's device id: a copy of a live one clones it,
   and DMarket cannot tell the two processes apart.
-- A 1.x `dataDir` is used by 2.0 as it is: no file is renamed or moved.
+- A 1.x `dataDir` is used by 2.0 as it is: no file is renamed or moved. The one exception is 1.x's
+  `steam-proxy-required`, which the SDK removes once the config sets `steam.proxyRequired` (see
+  [A proxy per account](#a-proxy-per-account)).
 
 ### Under Kubernetes
 
@@ -650,7 +737,8 @@ the account `default` of the process. What to check before you switch, and what 
   `503 DMARKET_UNREACHABLE` and holds nothing: push it again. The 1.x example bot does.
 - **Memory.** 1.x's 768 MB per account is too little: under a 768 MB limit the SDK reports `PROVER_MEMORY_LOW` as
   soon as it holds the account. Size the container by [Sizing the machine](#sizing-the-machine): about 2 GB for one
-  account.
+  account. A 1.x config that sets `prover.peakMemoryMb` (640 was 1.x's default) now sets what each proof slot is
+  counted for: drop the key, so the check counts 700 MB.
 
 **Switch.** One process per `dataDir`, so stop the old one first:
 
@@ -713,7 +801,7 @@ digest, never a tag: a tag can be moved, a digest cannot.
    section: `Digest sha256:…`), or read the tag's current one:
 
    ```bash
-   docker buildx imagetools inspect ghcr.io/dmarket/p2p-sdk:2.0.0-beta --format '{{json .Manifest}}' | jq -r .digest
+   docker buildx imagetools inspect ghcr.io/dmarket/p2p-sdk:2.0.1-beta --format '{{json .Manifest}}' | jq -r .digest
    ```
 
 2. Verify the signature on that digest. The signer and issuer are the release pipeline's, the same as the
@@ -737,7 +825,7 @@ digest, never a tag: a tag can be moved, a digest cannot.
    In Compose, pin the service's image the same way; the version tag before `@` is only a label, the digest decides:
 
    ```yaml
-       image: ghcr.io/dmarket/p2p-sdk:2.0.0-beta@sha256:<digest>
+       image: ghcr.io/dmarket/p2p-sdk:2.0.1-beta@sha256:<digest>
    ```
 
 The Linux archives come with `SHA256SUMS` and its Sigstore bundle. Verify the list, then the archive:
@@ -750,18 +838,18 @@ sha256sum -c SHA256SUMS --ignore-missing
 ```
 
 The tracker library inside, `@dmarket/p2p-tracker-headless`, is attested by its own release pipeline: the tarball npm
-serves for the version `GET /v1/health` names as `libraryVersion` (2.0.0-beta in this release) verifies with
+serves for the version `GET /v1/health` names as `libraryVersion` (2.0.1-beta in this release) verifies with
 
 ```bash
-npm pack @dmarket/p2p-tracker-headless@2.0.0-beta
-cosign verify-blob-attestation dmarket-p2p-tracker-headless-2.0.0-beta.tgz \
-  --bundle dmarket-p2p-tracker-headless-2.0.0-beta.tgz.sigstore.json --type slsaprovenance1 \
+npm pack @dmarket/p2p-tracker-headless@2.0.1-beta
+cosign verify-blob-attestation dmarket-p2p-tracker-headless-2.0.1-beta.tgz \
+  --bundle dmarket-p2p-tracker-headless-2.0.1-beta.tgz.sigstore.json --type slsaprovenance1 \
   --certificate-identity https://circleci.com/api/v2/projects/3443118d-c5bf-4ce8-8eec-9b8247ae948d/pipeline-definitions/045c3bb8-7414-5a87-b971-5732b4f80a38 \
   --certificate-oidc-issuer https://oidc.circleci.com/org/ccd3b83d-9d87-493f-b474-0a0dc676cea3
 ```
 
 with the bundle from the library's
-[GitHub Release](https://github.com/dmarket/p2p-tracker-core/releases/tag/v2.0.0-beta).
+[GitHub Release](https://github.com/dmarket/p2p-tracker-core/releases/tag/v2.0.1-beta).
 
 ## Install from the archive
 
@@ -770,8 +858,8 @@ Each release also ships a self-contained Linux archive per architecture,
 production dependencies, nothing to install. [Verify it](#verify-what-you-run) first, then:
 
 ```bash
-sudo tar -xzf dmarket-p2p-sdk-2.0.0-beta-linux-amd64.tar.gz -C /opt
-sudo ln -sfn /opt/dmarket-p2p-sdk-2.0.0-beta-linux-amd64 /opt/dmarket-p2p-sdk
+sudo tar -xzf dmarket-p2p-sdk-2.0.1-beta-linux-amd64.tar.gz -C /opt
+sudo ln -sfn /opt/dmarket-p2p-sdk-2.0.1-beta-linux-amd64 /opt/dmarket-p2p-sdk
 /opt/dmarket-p2p-sdk/bin/dmarket-p2p-sdk /etc/dmarket-p2p-sdk/config.json
 ```
 
@@ -900,7 +988,7 @@ curl -sS -i "$SDK/v1/health" -H "Authorization: Bearer $SDK_SECRET"
 | `400` | the key pair is malformed, or DMarket refused it | `INVALID_KEY` |
 | `400` | the token is not a Steam access token the SDK will hold: neither the `web` nor the `web:community` audience, a refresh token, expired | `INVALID_TOKEN` |
 | `400` | the token push's `proxy` is a string but not an `http://[user:pass@]host:port` URL; nothing is held, the held token and proxy stay | `INVALID_PROXY` |
-| `400` | the token push has no `proxy` (or `null`), `steam.proxyRequired` is set, and none is held: push the token with its proxy; nothing is held | `STEAM_PROXY_REQUIRED` |
+| `400` | the token push has no `proxy` (or `null`), a proxy is required (`steam.proxyRequired`, or 1.x's pin file on the account `default`), and none is held: push the token with its proxy; nothing is held | `STEAM_PROXY_REQUIRED` |
 | `400` | the token push's `proxy` is `null` and a proxy is held: the proxy can be replaced, never dropped; nothing is held | `STEAM_PROXY_LOCKED` |
 | `401` | no bearer, or the wrong one; checked before anything else | `UNAUTHORIZED` |
 | `404` | no such route | `NOT_FOUND` |
@@ -947,8 +1035,8 @@ line after a run held back carries how many were, as `suppressed`; health is not
   "steamTokenExpiresAt": null,
   "steamProxy": "none",
   "lastHeartbeatAt": null,
-  "version": "2.0.0-beta",
-  "libraryVersion": "2.0.0-beta"
+  "version": "2.0.1-beta",
+  "libraryVersion": "2.0.1-beta"
 }
 ```
 
@@ -975,14 +1063,14 @@ while a Steam proxy is held and `none` otherwise; it never shows the proxy.
 | `STEAM_SESSION_REJECTED` | degraded | Steam refused the session (revoked, or logged out elsewhere): log in again and push the new token. |
 | `STEAM_RATE_LIMITED` | degraded | Steam is throttling; the SDK backs off by itself. |
 | `STEAM_UNREACHABLE` | degraded | Steam could not be read. Usually passes; check the network if it stays. |
-| `STEAM_PROXY_MISSING` | degraded | `steam.proxyRequired` is `true` and the account holds no proxy: push the token with its proxy. Until then nothing goes to Steam. |
+| `STEAM_PROXY_MISSING` | degraded | The account requires a proxy (`steam.proxyRequired`, or 1.x's pin file on the account `default`) and holds none: push the token with its proxy. Until then nothing goes to Steam. |
 | `STEAM_PROXY_UNREACHABLE` | degraded | The proxy pushed with the Steam token cannot be reached, so nothing goes to Steam: creating and cancelling offers wait, and neither is reported failed for it. Fix the proxy, or push another one with the token. |
 | `SDK_UPDATE_REQUIRED` | degraded | The library is below DMarket's minimum version: update (see [Versions and updates](#versions-and-updates)). The deals in progress are still finished. |
 | `SDK_UPDATE_DUE` | info | DMarket's minimum version moves above the library's at the time in `message`: update before then. |
 | `NOTARY_UNAVAILABLE` | degraded | The notary cannot be reached or is busy; proofs back off and try again by themselves. Check the network and `prover.notaryUrl` if it stays. |
 | `NOTARY_NOT_ADMITTED` | degraded | The notary did not admit the session; proofs wait a minute and try again. |
 | `PROVER_KILLED` | degraded | A prover process ran out of memory or past its deadline. The SDK lives and proves again later; raise the memory limit if it repeats. |
-| `PROVER_MEMORY_LOW` | degraded | The memory limit (read at start and as accounts are added) leaves less than `prover.peakMemoryMb` per proof slot beside the SDK's memory now. Raise the limit (see [Sizing the machine](#sizing-the-machine)). |
+| `PROVER_MEMORY_LOW` | degraded | On `GET /v1/health` only, never in an account's health on `/v2`: the process's problem of [Pool health](#pool-health-and-liveness), repeated for `default`. The memory limit (read at start and as accounts are added) leaves less than `prover.peakMemoryMb` per proof slot beside the SDK's memory now. Raise the limit (see [Sizing the machine](#sizing-the-machine)). |
 | `PROOF_FAILED` | degraded | A proof for a deal could not be made or delivered; `message` says why. |
 | `CYCLE_FAILED` | degraded | The account's last cycle ended in an unexpected error; the next cycle that ends normally clears it. |
 | `DIRECTIVE_FAILED` | degraded | Creating or cancelling an offer failed (item gone, trade hold, a Steam error); `message` says which. |
@@ -1074,10 +1162,10 @@ Two versions matter: the SDK's own (`version`) and that of the `@dmarket/p2p-tra
 the labels `org.opencontainers.image.version` and `com.dmarket.p2p-tracker-headless.version`:
 
 ```bash
-docker inspect --format '{{ index .Config.Labels "com.dmarket.p2p-tracker-headless.version" }}' ghcr.io/dmarket/p2p-sdk:2.0.0-beta
+docker inspect --format '{{ index .Config.Labels "com.dmarket.p2p-tracker-headless.version" }}' ghcr.io/dmarket/p2p-sdk:2.0.1-beta
 ```
 
-**Image tags.** A release `X.Y.Z` is tagged `X.Y.Z`, `X.Y` and `latest`. A pre-release such as `2.0.0-beta` gets its
+**Image tags.** A release `X.Y.Z` is tagged `X.Y.Z`, `X.Y` and `latest`. A pre-release such as `2.0.1-beta` gets its
 exact tag only, never `X.Y` or `latest`: pin it by that tag, or better by the digest you
 [verified](#verify-what-you-run).
 

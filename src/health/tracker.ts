@@ -7,6 +7,7 @@ import {
   type ProofFailure,
   type ProofOutcome,
   type SteamTokenPushResult,
+  type TrackedDealRef,
   type TradingApiKeyPushResult,
   type TrackerState,
 } from "@dmarket/p2p-tracker-headless";
@@ -15,11 +16,87 @@ import { isoInstant } from "../time.js";
 import { sdkVersion } from "../version.js";
 import { PROBLEMS, problemFor, SEVERITY_RANK, type ProblemCode, type Severity } from "./problems.js";
 
-/** A deal a problem holds up, with the time it lapses when the SDK knows it. */
-export interface AffectedDeal {
-  readonly dealId: string;
-  readonly deadline: string | null;
+/**
+ * A deal a problem holds up, with the time it lapses when the SDK knows it. A deal id is reused when a buyer buys the
+ * same offer again: `steamOfferId` and `transactionId` say which attempt the problem is about, `null` when unknown.
+ * `transactionId` is the record DMarket tracked for the attempt when the problem's event came, or tracks now.
+ * `deadline` is the tracked attempt's only.
+ */
+export type AffectedDeal = Attempt & { readonly deadline: string | null };
+
+/**
+ * One attempt of a deal that a problem is about: its id, the Steam offer its event named, and the deal record DMarket
+ * tracked for it when the event came. Either is `null` when unknown: an event that named no offer (a create, or a
+ * refused write), or a deal DMarket did not track then.
+ */
+type Attempt = Pick<TrackedDealRef, "dealId" | "steamOfferId" | "transactionId">;
+
+/**
+ * The key of an attempt: its deal and offer when the offer is known, which stays the same for the attempt's whole life;
+ * the record tells apart only the attempts known by their deal id alone.
+ */
+const attemptKey = (attempt: Attempt): string =>
+  JSON.stringify(
+    attempt.steamOfferId === null
+      ? [attempt.dealId, null, attempt.transactionId]
+      : [attempt.dealId, attempt.steamOfferId],
+  );
+
+/** Deals named by id alone, as attempts. */
+const byIds = (ids: Iterable<string>): Attempt[] =>
+  [...ids].map((dealId) => ({ dealId, steamOfferId: null, transactionId: null }));
+
+/** Whether `seen` may be about `held`'s attempt: the same deal, and no offer or record both know that differs. */
+const mayBeSameAttempt = (held: Attempt, seen: Attempt): boolean =>
+  held.dealId === seen.dealId &&
+  !(held.steamOfferId !== null && seen.steamOfferId !== null && held.steamOfferId !== seen.steamOfferId) &&
+  !(held.transactionId !== null && seen.transactionId !== null && held.transactionId !== seen.transactionId);
+
+/**
+ * Whether `seen` is known to be `held`'s attempt: the same offer or the same record. An entry that knows neither is
+ * taken for whichever attempt of its deal there is: a problem whose event named no offer, of a deal DMarket did not
+ * track then, is shown under the attempt it tracks now.
+ */
+const isAttemptOf = (held: Attempt, seen: Attempt): boolean =>
+  mayBeSameAttempt(held, seen) &&
+  (isIdAlone(held) ||
+    (held.steamOfferId !== null && held.steamOfferId === seen.steamOfferId) ||
+    (held.transactionId !== null && held.transactionId === seen.transactionId));
+
+/** Whether an attempt is named by its deal id alone, with neither its offer nor its record. */
+const isIdAlone = (attempt: Attempt): boolean => attempt.steamOfferId === null && attempt.transactionId === null;
+
+/**
+ * Where `seen` goes in a map of problems kept per attempt, and the attempt to keep: the entry it already has, with the
+ * record kept once learned. An attempt known by its deal alone keeps one entry while its record is unknown at one event
+ * and known at another: a `null` record joins the deal's one offer-less entry, and a record learned moves that entry
+ * under it.
+ */
+function remember<V extends { readonly attempt: Attempt }>(
+  map: Map<string, V>,
+  seen: Attempt,
+): { key: string; attempt: Attempt; held: V | undefined } {
+  let held = map.get(attemptKey(seen));
+  if (held === undefined && seen.steamOfferId === null) {
+    const offerless = [...map].filter(
+      ([, it]) =>
+        it.attempt.dealId === seen.dealId &&
+        it.attempt.steamOfferId === null &&
+        (seen.transactionId === null || it.attempt.transactionId === null),
+    );
+    const only = offerless.length === 1 ? offerless[0] : undefined;
+    if (only !== undefined) {
+      held = only[1];
+      map.delete(only[0]);
+    }
+  }
+  const attempt = { ...seen, transactionId: seen.transactionId ?? held?.attempt.transactionId ?? null };
+  return { key: attemptKey(attempt), attempt, held };
 }
+
+/** The attempts of a map of problems that outlive their deal. */
+const attemptsIn = (entries: ReadonlyMap<string, { readonly attempt: Attempt }>): Attempt[] =>
+  [...entries.values()].map((it) => it.attempt);
 
 export interface Problem {
   readonly code: ProblemCode;
@@ -93,22 +170,31 @@ export class HealthTracker {
   private tokenHeldThisCycle = false;
   /** The deals whose creates or cancels waited for the Steam proxy since it last went down. */
   private readonly proxyHeldDeals = new Set<string>();
-  /** Each `cancel_offer` leased while no token was usable and not run since: when it was first and last issued. */
-  private readonly cancelsAwaitingToken = new Map<string, { first: number; last: number }>();
+  /**
+   * Each `cancel_offer` leased while no token was usable and not run since, by attempt: when it was first and last
+   * issued. Keyed by the attempt, so a cancel of an earlier attempt is not merged with a later one of the same deal
+   * id.
+   */
+  private readonly cancelsAwaitingToken = new Map<string, { attempt: Attempt; first: number; last: number }>();
   /** The deals `create_offer`s leased while writes are off named in the last two heartbeats. */
   private createsLeasedWhileDisabled = new Set<string>();
   private createsLeasedBefore = new Set<string>();
   /** Each `cancel_offer` leased while writes are off: when a heartbeat last carried it. */
   private readonly cancelsLeasedWhileDisabled = new Map<string, number>();
-  /** Each deal whose cancelled offer Steam shows traded: the offer id and when it was last seen so. */
-  private readonly acceptedAfterCancel = new Map<string, [string, number]>();
-  /** Each deal's last failed directive: what failed, and when a directive was last leased for the deal. */
-  private readonly directiveFailures = new Map<string, { message: string; leasedAt: number }>();
+  /** Each attempt whose cancelled offer Steam shows traded, by attempt: when it was last seen so. */
+  private readonly acceptedAfterCancel = new Map<string, { attempt: Attempt; seenAt: number }>();
+  /**
+   * Each attempt's last failed directive, by its key ([attemptKey]: deal and offer, or deal and record for a create
+   * that made no offer): what failed, and when a directive was last leased for that attempt.
+   */
+  private readonly directiveFailures = new Map<string, { attempt: Attempt; message: string; leasedAt: number }>();
   private readonly proofFailures = new Map<string, string>();
   /** Each decisive transition whose proof is due with no prover, keyed by deal and axis: the deal. */
   private readonly proofsWithoutProver = new Map<string, string>();
   private readonly proverFailures = new Map<string, ProofFailure>();
   private readonly classifiedProofs = new Set<string>();
+  /** The deals of the last snapshot by deal id, with their offer and record: an event's attempt is read from them. */
+  private trackedByDeal = new Map<string, readonly TrackedDealRef[]>();
   private proverMemory: string | null = null;
   private cycleFailed = false;
   private readonly since = new Map<ProblemCode, number>();
@@ -121,10 +207,16 @@ export class HealthTracker {
     private readonly accountId: string = DEFAULT_ACCOUNT,
   ) {}
 
-  /** Where a part of this account is pushed, for a problem's hint: the 1.x route for `default`, the pool's otherwise. */
-  private pushHint(part: "dmarketKey" | "steam"): string {
+  /**
+   * Where a part of this account is pushed, for a problem's hint: the 1.x route for `default`, the pool's otherwise.
+   * Every hint that names a route goes through here, so a pool account is never sent to `/v1`, which reaches `default`.
+   * `steamRoute` is the 1.x route without its body for `default`, for a hint that says nothing of the proxy; a pool
+   * account's route always names its body.
+   */
+  private pushHint(part: "dmarketKey" | "steam" | "steamRoute"): string {
     if (this.accountId === DEFAULT_ACCOUNT) {
-      return part === "dmarketKey" ? "PUT /v1/dmarket/key" : "PUT /v1/steam/session {accessToken, proxy}";
+      if (part === "dmarketKey") return "PUT /v1/dmarket/key";
+      return part === "steam" ? "PUT /v1/steam/session {accessToken, proxy}" : "PUT /v1/steam/session";
     }
     return part === "dmarketKey"
       ? `PATCH /v2/accounts/${this.accountId} {dmarketKey}`
@@ -137,8 +229,11 @@ export class HealthTracker {
     const now = this.nowMs();
     const deal = text(event.dealId);
     if (deal !== null && LEASING_EVENTS.has(String(event.event))) {
-      const failure = this.directiveFailures.get(deal);
-      if (failure) failure.leasedAt = now;
+      // Only the attempt the lease is known to be for: a new attempt's leases keep no earlier one's failure open.
+      const leased = this.attemptOf(deal, event);
+      for (const failure of this.directiveFailures.values()) {
+        if (isAttemptOf(failure.attempt, leased)) failure.leasedAt = now;
+      }
     }
     switch (event.event) {
       case "CycleStarted":
@@ -160,7 +255,9 @@ export class HealthTracker {
           if (cancel) this.cancelsLeasedWhileDisabled.set(deal, now);
           else this.createsLeasedWhileDisabled.add(deal);
         } else if (event.reason === reasons().steamSessionMissing && cancel) {
-          this.cancelsAwaitingToken.set(deal, { first: this.cancelsAwaitingToken.get(deal)?.first ?? now, last: now });
+          // One attempt is one entry for its whole life: a record learned once is kept after its deal leaves tracking.
+          const { key, attempt, held } = remember(this.cancelsAwaitingToken, this.attemptOf(deal, event));
+          this.cancelsAwaitingToken.set(key, { attempt, first: held?.first ?? now, last: now });
         }
         break;
       }
@@ -206,23 +303,36 @@ export class HealthTracker {
         if (!this.throttledThisCycle) this.throttledDeals.clear();
         if (!this.tokenHeldThisCycle) this.tokenHeldDeals.clear();
         break;
-      case "DirectiveExecuted":
+      case "DirectiveExecuted": {
         if (deal === null) break;
-        // The cancel ran, however it ended: a failure is DIRECTIVE_FAILED's from here on.
-        if (event.kind === directiveActions().cancelOffer) this.cancelsAwaitingToken.delete(deal);
+        const attempt = this.attemptOf(deal, event);
+        // The cancel ran, however it ended: a failure is DIRECTIVE_FAILED's from here on. One that names no offer
+        // settles every cancel of the deal that waits, whatever their record.
+        if (event.kind === directiveActions().cancelOffer) {
+          deleteWhere(
+            this.cancelsAwaitingToken,
+            (it) =>
+              it.attempt.dealId === deal &&
+              (attempt.steamOfferId === null || mayBeSameAttempt(it.attempt, attempt)),
+          );
+        }
         if (event.status === FAILED) {
           const message = `${String(event.kind)} failed: ${text(event.error) ?? "no detail"}`;
-          this.directiveFailures.set(deal, { message, leasedAt: now });
+          const { key, attempt: known } = remember(this.directiveFailures, attempt);
+          this.directiveFailures.set(key, { attempt: known, message, leasedAt: now });
         } else {
-          this.directiveFailures.delete(deal);
+          // A success clears its own attempt's failure, not one known to be an earlier attempt's.
+          this.settleFailures(attempt);
         }
         break;
+      }
       // An offer gone already is what the cancel was for: nothing is left to fix, whatever the cancel reported.
       case "FailedCancelChecked":
         if (deal === null) break;
-        if (event.kind === failedCancelKinds().alreadyInactive) this.directiveFailures.delete(deal);
+        if (event.kind === failedCancelKinds().alreadyInactive) this.settleFailures(this.attemptOf(deal, event));
         if (event.kind === failedCancelKinds().alreadyTraded) {
-          this.acceptedAfterCancel.set(deal, [String(event.steamOfferId), now]);
+          const { key, attempt } = remember(this.acceptedAfterCancel, this.attemptOf(deal, event));
+          this.acceptedAfterCancel.set(key, { attempt, seenAt: now });
         }
         break;
       case "ProofFailed": {
@@ -272,23 +382,91 @@ export class HealthTracker {
   }
 
   /**
+   * An event's attempt: its deal, the offer it names, and the record DMarket tracked for that offer, or for the deal
+   * when the event names no offer and DMarket tracked one attempt of it, as of the last event.
+   */
+  private attemptOf(deal: string, event: Readonly<Record<string, unknown>>): Attempt {
+    const steamOfferId = text(event.steamOfferId);
+    const refs = this.trackedByDeal.get(deal) ?? [];
+    const sole = (list: readonly TrackedDealRef[]) => (list.length === 1 ? list[0] : undefined);
+    // An offer DMarket has not bound yet is the one its deal's offer-less attempt just made, but only a create makes an
+    // offer: an unmatched cancel is of an earlier attempt's, and its record stays unknown.
+    const made = event.kind === directiveActions().createOffer;
+    const ref =
+      steamOfferId === null
+        ? sole(refs)
+        : (refs.find((it) => it.steamOfferId === steamOfferId) ??
+          (made ? sole(refs.filter((it) => it.steamOfferId === null)) : undefined));
+    return { dealId: deal, steamOfferId, transactionId: ref?.transactionId ?? null };
+  }
+
+  /** The attempt DMarket tracks now that `attempt` is known to be, if any. */
+  private trackedAttempt(attempt: Attempt): TrackedDealRef | undefined {
+    return this.trackedByDeal.get(attempt.dealId)?.find((it) => isAttemptOf(attempt, it));
+  }
+
+  /**
+   * Takes the deals DMarket tracks now, the one place that sets [trackedByDeal], and ages out the problems kept per
+   * attempt against them. Called after every event ([prune]) and on every health read, so an event's attempt is
+   * resolved against the tracking as of the last event, not as of the last health read; tracking only changes with
+   * `HeartbeatSent`, itself an event.
+   */
+  private track(trackedDeals: readonly TrackedDealRef[]): void {
+    this.trackedByDeal = byDeal(trackedDeals);
+    this.pruneAttempts(this.nowMs());
+  }
+
+  /**
+   * Ages out the problems kept per attempt, on every event as on every health read, so they do not pile up when health
+   * is not read: a waiting cancel after the offer's life, an accepted-after-cancel after its window, and a failure of
+   * an attempt DMarket no longer tracks once its directives are no longer issued (a create every heartbeat, a cancel
+   * about every 30 minutes).
+   */
+  private pruneAttempts(now: number): void {
+    deleteWhere(this.cancelsAwaitingToken, (issues) => now - issues.first >= CANCEL_OFFER_LIFETIME);
+    deleteWhere(this.acceptedAfterCancel, ({ seenAt }) => now - seenAt > ACCEPTED_AFTER_CANCEL_SHOWN);
+    deleteWhere(
+      this.directiveFailures,
+      (failure) =>
+        this.trackedAttempt(failure.attempt) === undefined && now - failure.leasedAt > CANCEL_REISSUED_WITHIN,
+    );
+  }
+
+  /** Clears the directive failures an outcome of `attempt` settles: those known to be its attempt ([isAttemptOf]). */
+  private settleFailures(attempt: Attempt): void {
+    // A failure that knows its offer or record is settled only by an outcome sharing one; one known by its deal alone
+    // is settled by any outcome of the deal.
+    deleteWhere(this.directiveFailures, (it) => isAttemptOf(it.attempt, attempt));
+  }
+
+  /**
    * Drops the per-deal proof entries of every deal the tracker no longer tracks: `proofFailures`, `proverFailures` and
    * `classifiedProofs` would otherwise grow with each deal that failed a proof, whether or not health is ever read.
    */
-  prune(trackedDealIds: Iterable<string>): void {
-    const tracked = new Set(trackedDealIds);
-    const untracked = (deal: string) => !tracked.has(deal);
+  prune(trackedDeals: readonly TrackedDealRef[]): void {
+    this.track(trackedDeals);
+    const untracked = (deal: string) => !this.trackedByDeal.has(deal);
     for (const deal of this.proofFailures.keys()) if (untracked(deal)) this.proofFailures.delete(deal);
     for (const deal of this.proverFailures.keys()) if (untracked(deal)) this.proverFailures.delete(deal);
     for (const deal of this.classifiedProofs) if (untracked(deal)) this.classifiedProofs.delete(deal);
   }
 
   /** The deals each per-deal proof map holds now. */
-  dealEntries(): { proofFailures: string[]; proverFailures: string[]; classifiedProofs: string[] } {
+  dealEntries(): {
+    proofFailures: string[];
+    proverFailures: string[];
+    classifiedProofs: string[];
+    attempts: { cancelsAwaitingToken: number; directiveFailures: number; acceptedAfterCancel: number };
+  } {
     return {
       proofFailures: [...this.proofFailures.keys()],
       proverFailures: [...this.proverFailures.keys()],
       classifiedProofs: [...this.classifiedProofs],
+      attempts: {
+        cancelsAwaitingToken: this.cancelsAwaitingToken.size,
+        directiveFailures: this.directiveFailures.size,
+        acceptedAfterCancel: this.acceptedAfterCancel.size,
+      },
     };
   }
 
@@ -327,10 +505,11 @@ export class HealthTracker {
    */
   snapshot(state: TrackerState): Health {
     const now = this.nowMs();
-    const tracked = state.trackedDealIds;
+    this.track(state.trackedDeals);
+    const tracked: readonly Attempt[] = state.trackedDeals;
     const expiresAt = state.steamTokenExpiresAtMs;
-    const open = new Map<ProblemCode, { message: string; deals: readonly string[] }>();
-    const raise = (code: ProblemCode, message: string, deals: Iterable<string> = []) => {
+    const open: OpenProblems = new Map();
+    const raise = (code: ProblemCode, message: string, deals: Iterable<Attempt> = []) => {
       open.set(code, { message, deals: [...deals] });
     };
 
@@ -364,7 +543,7 @@ export class HealthTracker {
       }
     }
     if (expiresAt === null) {
-      raise("STEAM_TOKEN_MISSING", "push a Steam access token: PUT /v1/steam/session", tracked);
+      raise("STEAM_TOKEN_MISSING", `push a Steam access token: ${this.pushHint("steamRoute")}`, tracked);
     } else if (expiresAt <= now) {
       raise("STEAM_TOKEN_EXPIRED", `the Steam token expired at ${isoInstant(expiresAt)}`, tracked);
     } else if (expiresAt - now < EXPIRING_WITHIN) {
@@ -372,7 +551,7 @@ export class HealthTracker {
       // even when their deal has left the tracking list.
       raise("STEAM_TOKEN_EXPIRING", `the Steam token expires at ${isoInstant(expiresAt)}`, [
         ...tracked,
-        ...this.tokenHeldDeals,
+        ...byIds(this.tokenHeldDeals),
       ]);
     }
     // A pinned account gets no token held without its proxy: until one is pushed with it, nothing reaches Steam.
@@ -408,8 +587,8 @@ export class HealthTracker {
       raise(
         "STEAM_PROXY_UNREACHABLE",
         "the proxy pushed with the Steam token cannot be reached: nothing goes to Steam until it answers, or another " +
-          "proxy is pushed: PUT /v1/steam/session",
-        [...tracked, ...this.proxyHeldDeals],
+          `proxy is pushed: ${this.pushHint("steamRoute")}`,
+        [...tracked, ...byIds(this.proxyHeldDeals)],
       );
       this.proxyWasDown = true;
     } else {
@@ -422,7 +601,7 @@ export class HealthTracker {
     // Behind a proxy that is down every Steam read fails: that is the proxy's problem, not Steam's.
     if (this.steamRead && !state.steamProxyUnreachable) raise(...this.steamRead);
     if (this.throttledDeals.size > 0) {
-      raise("STEAM_RATE_LIMITED", "Steam offer creation is cooling down", this.throttledDeals);
+      raise("STEAM_RATE_LIMITED", "Steam offer creation is cooling down", byIds(this.throttledDeals));
     }
     if (this.cycleFailed) raise("CYCLE_FAILED", "the account's last cycle threw an unexpected error");
     this.raiseDealProblems(state, now, open, raise);
@@ -433,7 +612,6 @@ export class HealthTracker {
     const expiresAt = state.steamTokenExpiresAtMs;
     // A waiting cancel stands until it runs, though its deal has usually left the tracking list and DMarket issues the
     // cancel only now and then: the offer may be open all that while. A token pushed meanwhile runs it at its next issue.
-    deleteWhere(this.cancelsAwaitingToken, (issues) => now - issues.first >= CANCEL_OFFER_LIFETIME);
     if (this.cancelsAwaitingToken.size > 0) {
       const heldBack =
         "DMarket asks to cancel a Steam offer: with a usable Steam token held, it runs when DMarket issues it again";
@@ -441,12 +619,12 @@ export class HealthTracker {
       const message =
         expiresAt === null || expiresAt <= now
           ? "DMarket asks to cancel a Steam offer and there is no usable Steam token: the offer stays open until one " +
-            "is pushed (PUT /v1/steam/session)"
+            `is pushed (${this.pushHint("steamRoute")})`
           : overdue
             ? `${heldBack}, which it has not for over ${String(CANCEL_REISSUED_WITHIN / MINUTE)} minutes: the offer ` +
               "can be cancelled by hand on Steam"
             : heldBack;
-      raise("STEAM_CANCEL_PENDING", message, this.cancelsAwaitingToken.keys());
+      raise("STEAM_CANCEL_PENDING", message, attemptsIn(this.cancelsAwaitingToken));
     }
     // A create is leased again every heartbeat while its window lasts; a cancel only now and then, so it stands until
     // its next issue is due rather than blinking out in between.
@@ -460,22 +638,22 @@ export class HealthTracker {
       raise(
         "STEAM_WRITES_DISABLED",
         "DMarket leases Steam offer writes to this SDK, which runs with steamWrites: false; they lapse to another device",
-        writesNotRun,
+        byIds(writesNotRun),
       );
     }
-    deleteWhere(this.acceptedAfterCancel, ([, seen]) => now - seen > ACCEPTED_AFTER_CANCEL_SHOWN);
-    const lastAccepted = [...this.acceptedAfterCancel].at(-1);
+    const lastAccepted = [...this.acceptedAfterCancel.values()].at(-1);
     if (lastAccepted) {
-      const [deal, [offer]] = lastAccepted;
+      const { dealId, steamOfferId } = lastAccepted.attempt;
+      const offer = steamOfferId === null ? "a Steam offer" : `the Steam offer ${steamOfferId}`;
       raise(
         "OFFER_ACCEPTED_AFTER_CANCEL",
-        `DMarket asked to cancel the Steam offer ${offer} of deal ${deal}, and Steam shows it accepted: the trade ` +
-          "went through after the deal was cancelled, and a person has to look at it",
-        this.acceptedAfterCancel.keys(),
+        `DMarket asked to cancel ${offer} of deal ${dealId}, and Steam shows it accepted: ` +
+          "the trade went through after the deal was cancelled, and a person has to look at it",
+        attemptsIn(this.acceptedAfterCancel),
       );
     }
     const firstProofFailure = this.proofFailures.values().next();
-    if (!firstProofFailure.done) raise("PROOF_FAILED", firstProofFailure.value, this.proofFailures.keys());
+    if (!firstProofFailure.done) raise("PROOF_FAILED", firstProofFailure.value, byIds(this.proofFailures.keys()));
     // A refused proof can name a problem a heartbeat already raised (a refused key, a skewed clock): its deals join.
     const byCode = new Map<ProblemCode, [string, ProofFailure][]>();
     for (const entry of this.proverFailures) {
@@ -483,7 +661,7 @@ export class HealthTracker {
       if (code !== null) byCode.set(code, [...(byCode.get(code) ?? []), entry]);
     }
     for (const [code, entries] of byCode) {
-      const deals = entries.map(([deal]) => deal);
+      const deals = byIds(entries.map(([deal]) => deal));
       const held = open.get(code);
       const last = entries.at(-1);
       if (held) open.set(code, { message: held.message, deals: [...held.deals, ...deals] });
@@ -491,26 +669,22 @@ export class HealthTracker {
     }
     if (this.proverMemory !== null) raise("PROVER_MEMORY_LOW", this.proverMemory);
     // A deal DMarket no longer tracks owes no proof.
-    deleteWhere(this.proofsWithoutProver, (deal) => !state.trackedDealIds.includes(deal));
+    deleteWhere(this.proofsWithoutProver, (deal) => !this.trackedByDeal.has(deal));
     if (this.proofsWithoutProver.size > 0) {
       raise(
         "PROVER_DISABLED",
         "DMarket requires a proof for these deals and this SDK has no prover (prover.enabled is false, or its files " +
           "were not found): they do not advance until the prover is enabled, or DMarket stops requiring the proof",
-        this.proofsWithoutProver.values(),
+        byIds(this.proofsWithoutProver.values()),
       );
-    }
-    // A deal DMarket still tracks keeps its failure until an attempt succeeds. One it no longer tracks keeps it while
-    // its directives are still issued: a create every heartbeat, a cancel about every 30 minutes. Past that DMarket has
-    // given up on it, and so does the problem.
-    for (const [deal, failure] of this.directiveFailures) {
-      if (!state.trackedDealIds.includes(deal) && now - failure.leasedAt > CANCEL_REISSUED_WITHIN) {
-        this.directiveFailures.delete(deal);
-      }
     }
     const firstDirectiveFailure = this.directiveFailures.values().next();
     if (!firstDirectiveFailure.done) {
-      raise("DIRECTIVE_FAILED", firstDirectiveFailure.value.message, this.directiveFailures.keys());
+      raise(
+        "DIRECTIVE_FAILED",
+        firstDirectiveFailure.value.message,
+        attemptsIn(this.directiveFailures),
+      );
     }
   }
 
@@ -523,12 +697,26 @@ export class HealthTracker {
         const at = Object.hasOwn(state.dealDeadlines, deal) ? state.dealDeadlines[deal] : undefined;
         return at === undefined ? null : isoInstant(at);
       };
+      const affected = new Map<string, AffectedDeal>();
+      for (const deal of deals) {
+        // The attempt DMarket tracks now, when it is the one the problem is about: it fills what the problem did not
+        // know, and only it has a deadline.
+        const current = this.trackedAttempt(deal);
+        const entry: AffectedDeal = {
+          dealId: deal.dealId,
+          // A deal named by id alone is the one the heartbeat gave its deadline for; another attempt has none.
+          deadline: current !== undefined || isIdAlone(deal) ? deadline(deal.dealId) : null,
+          steamOfferId: deal.steamOfferId ?? current?.steamOfferId ?? null,
+          transactionId: deal.transactionId ?? current?.transactionId ?? null,
+        };
+        affected.set(attemptKey(entry), entry);
+      }
       return {
         code,
         severity: PROBLEMS[code],
         since: isoInstant(first),
         message,
-        affectedDeals: [...new Set(deals)].map((dealId) => ({ dealId, deadline: deadline(dealId) })),
+        affectedDeals: [...affected.values()],
       };
     });
     const worst = Math.max(SEVERITY_RANK.info, ...problems.map((it) => SEVERITY_RANK[it.severity]));
@@ -546,8 +734,19 @@ export class HealthTracker {
   }
 }
 
-type OpenProblems = Map<ProblemCode, { message: string; deals: readonly string[] }>;
-type Raise = (code: ProblemCode, message: string, deals?: Iterable<string>) => void;
+type OpenProblems = Map<ProblemCode, { message: string; deals: readonly Attempt[] }>;
+type Raise = (code: ProblemCode, message: string, deals?: Iterable<Attempt>) => void;
+
+/** Tracked deals by deal id: built once a snapshot, read for each attempt a problem names. */
+function byDeal(deals: readonly TrackedDealRef[]): Map<string, readonly TrackedDealRef[]> {
+  const by = new Map<string, TrackedDealRef[]>();
+  for (const deal of deals) {
+    const list = by.get(deal.dealId);
+    if (list === undefined) by.set(deal.dealId, [deal]);
+    else list.push(deal);
+  }
+  return by;
+}
 
 function deleteWhere<K, V>(map: Map<K, V>, test: (value: V) => boolean): void {
   for (const [key, value] of map) if (test(value)) map.delete(key);

@@ -20,7 +20,10 @@ export type RemovalOutcome =
   | { ok: false; error: "ACCOUNT_NOT_FOUND" }
   | { ok: false; error: "ACCOUNT_HAS_OPEN_DEALS"; details: { openDeals: AffectedDeal[] } };
 
-/** One mutex per Account id: removal and push of the same id run one after the other, in the order they asked. */
+/**
+ * One mutex per Account id: a removal and the pushes of one id run one after the other. A batch push takes its ids'
+ * locks one at a time in sorted order, so a later request for an id the batch has not reached yet may run first.
+ */
 export class AccountLocks {
   readonly #tails = new Map<string, Promise<unknown>>();
 

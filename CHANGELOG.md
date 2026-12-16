@@ -8,6 +8,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and commi
 
 ## [Unreleased]
 
+## [2.0.1-beta] - 2026-12-15
+
+### Added
+
+- Each element of an account problem's `affectedDeals` names `steamOfferId` and `transactionId` (`null` when unknown).
+  DMarket reuses a deal id when a buyer buys the same offer again, and a problem that outlives its deal
+  (`STEAM_CANCEL_PENDING`, `DIRECTIVE_FAILED`, `OFFER_ACCEPTED_AFTER_CANCEL`) is now kept per attempt, by its Steam
+  offer, or by its deal record when its event named no offer: an earlier attempt's problem is no longer merged with
+  the tracked one, nor shown with its deadline, and a success or a lease of the new attempt no longer clears or
+  prolongs the earlier one's failure. A cancel that names no offer settles every waiting cancel of the deal. A problem
+  whose event named no offer, of a deal DMarket did not track then, knows neither and is taken for the attempt tracked
+  now. Needs the tracker library 2.0.1-beta.
+
+### Changed
+
+- Built on the tracker library `@dmarket/p2p-tracker-headless` 2.0.1-beta
+  ([release notes](https://github.com/dmarket/p2p-tracker-core/releases/tag/v2.0.1-beta)), installed from npm at that
+  exact version. Its `ws` is still raised to 8.23.2 by an override.
+
+### Fixed
+
+- The hints of `STEAM_TOKEN_MISSING`, `STEAM_PROXY_UNREACHABLE` and `STEAM_CANCEL_PENDING` on an account of a pool named
+  `PUT /v1/steam/session`, which pushes to the account `default`; they now name the account's own
+  `PATCH /v2/accounts/{accountId}`, as the other hints already did. The account `default` keeps its `/v1` hints.
+
 ## [2.0.0-beta] - 2026-12-11
 
 **Raise the memory limit to 2 GB before upgrading (768 MB degrades: `PROVER_MEMORY_LOW`).** See **Upgrading from
@@ -60,18 +85,18 @@ from the changes under **Changed** and **Upgrading from 1.x**.
 
 - **The `/v1` routes are the account `default` of the process.** `PUT /v1/dmarket/key`, `PUT /v1/steam/session` and
   `GET /v1/health` take the same bodies and give the same answers as in 1.x, for that one account.
-- **The container's `HEALTHCHECK` now asks `GET /v2/live`:** a container is unhealthy only while the SDK does not
-  answer. A container whose one account is offline, or `down`, is no longer reported unhealthy, and one with no account
-  pushed yet is healthy. Watch `GET /v1/health` (or Pool health) for the account.
-- **A management secret is at least 256 bits** (64 hex or 43 base64url characters) and random. A shorter one, or one
-  of low diversity, now refuses the start (exit code 2). `openssl rand -hex 32` makes one.
-- **A non-loopback `listenHost` refuses the start** (exit code 2) unless `management.allowNonLocal` is `true`; with it
-  the SDK logs an error at start and reports `MANAGEMENT_NOT_LOCAL`. A 1.x config with `"listenHost": "0.0.0.0"`
-  needs the new key, or the Unix socket instead.
-- **Every new key is checked with DMarket before it is held, the first one included.** In 1.x a first key was held
-  unchecked; on `/v1` a first key pushed while DMarket is unreachable is now answered `503 DMARKET_UNREACHABLE` instead
-  of `204`, and is held once pushed again.
-- **1.1.0-beta's per-account Proxy pin is replaced by the process-wide `steam.proxyRequired`.** A held proxy still can
+- **Breaking for a 1.x bot: the container's `HEALTHCHECK` now asks `GET /v2/live`:** a container is unhealthy only while
+  the SDK does not answer. A container whose one account is offline, or `down`, is no longer reported unhealthy, and one
+  with no account pushed yet is healthy. Watch `GET /v1/health` (or Pool health) for the account.
+- **Breaking for a 1.x bot: a management secret is at least 256 bits** (64 hex or 43 base64url characters) and random. A
+  shorter one, or one of low diversity, now refuses the start (exit code 2). `openssl rand -hex 32` makes one.
+- **Breaking for a 1.x bot: a non-loopback `listenHost` refuses the start** (exit code 2) unless
+  `management.allowNonLocal` is `true`; with it the SDK logs an error at start and reports `MANAGEMENT_NOT_LOCAL`. A 1.x
+  config with `"listenHost": "0.0.0.0"` needs the new key, or the Unix socket instead.
+- **Breaking for a 1.x bot: every new key is checked with DMarket before it is held, the first one included.** In 1.x a
+  first key was held unchecked; on `/v1` a first key pushed while DMarket is unreachable is now answered
+  `503 DMARKET_UNREACHABLE` instead of `204`, and is held once pushed again.
+- **1.1.0-beta's per-account Proxy pin gives way to the process-wide `steam.proxyRequired`.** A held proxy still can
   be replaced and never dropped (`STEAM_PROXY_LOCKED`) while the process runs. Set `steam.proxyRequired: true` to
   refuse a token without a proxy on every account (`STEAM_PROXY_REQUIRED`, `STEAM_PROXY_MISSING`).
   `STEAM_PROXY_PIN_FAILED` is gone. A `dataDir` that holds 1.x's `steam-proxy-required` file keeps its account
@@ -94,9 +119,10 @@ from the changes under **Changed** and **Upgrading from 1.x**.
   refresh that hangs counting each period) stops every account and exits with code 1, and one that loses it while
   starting refuses the start before it listens. Only the lock's holder settles a 1.x pin file: a start the lock refuses
   leaves it as it is.
-- The image refuses to start with `NODE_OPTIONS` holding `--inspect`, `--inspect-brk`, `--inspect-port`,
-  `--inspect-wait`, `--heapsnapshot-signal` or `--heapsnapshot-near-heap-limit`, disables core dumps, ignores
-  `SIGUSR1` as an inspector signal, and caps the JavaScript heap at 1 GiB.
+- **Breaking for a 1.x bot: the image refuses to start with an inspector or heap-snapshot flag in `NODE_OPTIONS`**
+  (`--inspect`, `--inspect-brk`, `--inspect-port`, `--inspect-wait`, `--heapsnapshot-signal` or
+  `--heapsnapshot-near-heap-limit`). It also disables core dumps, ignores `SIGUSR1` as an inspector signal, and caps the
+  JavaScript heap at 1 GiB.
 - Built on the tracker library `@dmarket/p2p-tracker-headless` 2.0.0-beta
   ([release notes](https://github.com/dmarket/p2p-tracker-core/releases/tag/v2.0.0-beta)), installed from npm at that
   exact version; its tarball is attested keyless by the library's release pipeline (README, "Verify what you run").
@@ -108,7 +134,8 @@ from the changes under **Changed** and **Upgrading from 1.x**.
   reports `PROVER_MEMORY_LOW` as soon as it holds the account. Give one account about 2 GB (`mem_limit: 2g` in the
   example Compose file); the README's "Sizing the machine" has the formula, and "Migration from 1.x" the whole switch.
 - **The config and `dataDir` carry over.** A 1.x config starts 2.0 unless its `managementSecret` is under 256 bits or
-  its `listenHost` is not loopback (see **Changed**). A 1.x `dataDir` is used as it is: nothing is renamed or moved.
+  its `listenHost` is not loopback (see **Changed**). A 1.x `dataDir` is used as it is: nothing is renamed or moved,
+  except that 1.x's `steam-proxy-required` is removed once the config sets `steam.proxyRequired` (see **Changed**).
 - **The first cycle proves again.** 1.x's stored deal state does not say which Steam offer it was about, so on each
   account's first cycle under 2.0 its live deals' current status is reported again and each decisive transition is
   proved again: about one proof per live deal, queued by deadline, roughly N ÷ `prover.poolSize` × 30 s of proving for N
@@ -196,7 +223,8 @@ from the changes under **Changed** and **Upgrading from 1.x**.
 - Pre-release versions (`X.Y.Z-beta`, `X.Y.Z-rc.1`): released from `release/vX.Y.Z-<pre>` like a stable version, but
   the image gets only its exact tag, never `X.Y` or `latest`, and the GitHub Release is marked a pre-release.
 
-[Unreleased]: https://github.com/dmarket/p2p-sdk/compare/v2.0.0-beta...main
+[Unreleased]: https://github.com/dmarket/p2p-sdk/compare/v2.0.1-beta...main
+[2.0.1-beta]: https://github.com/dmarket/p2p-sdk/compare/v2.0.0-beta...v2.0.1-beta
 [2.0.0-beta]: https://github.com/dmarket/p2p-sdk/compare/v1.1.0-beta...v2.0.0-beta
 [1.1.0-beta]: https://github.com/dmarket/p2p-sdk/compare/v1.0.0-beta...v1.1.0-beta
 [1.0.0-beta]: https://github.com/dmarket/p2p-sdk/releases/tag/v1.0.0-beta

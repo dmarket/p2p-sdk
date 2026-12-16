@@ -46,6 +46,7 @@ function account(id: string, problems: Problem[] = [], steamProxy: "set" | "none
 function request(over: Partial<ProofRequestState> & { accountLabel: string; dealId: string }): ProofRequestState {
   return {
     kind: "status",
+    read: "trade_offer",
     state: "queued",
     deadlineMs: null,
     position: 1,

@@ -1,6 +1,6 @@
 {"event":"CycleStarted"}
 {"event":"HeartbeatSent","ttlSeconds":100,"tracking":2,"directives":1}
-{"event":"DirectiveDropped","kind":"cancel_offer","directiveId":"dir-2","reason":"not run: no usable Steam session on this client","dealId":"deal-1"}
+{"event":"DirectiveDropped","kind":"cancel_offer","directiveId":"dir-2","reason":"not run: no usable Steam session on this client","dealId":"deal-1","steamOfferId":"555"}
 {"event":"ReLoginNeeded","axis":"steam"}
 {"event":"MarketplaceServerError","endpoint":"heartbeat","statusCode":502}
 {"event":"LinkedSteamIdMismatch","linkedSteamId":"76561198000000001","tokenSteamId":"76561198000000099"}
@@ -9,15 +9,17 @@
 {"event":"CycleCompleted","directivesExecuted":1,"reportsSent":2,"proofsSubmitted":1,"watching":3}
 {"event":"DirectiveExecuted","kind":"cancel_offer","status":"FAILED","steamOfferId":"555","dealId":"deal-1","error":"Steam refused it"}
 {"event":"FailedCancelChecked","dealId":"deal-1","steamOfferId":"555","kind":"already_traded","offerState":3}
-{"event":"ProofFailed","dealId":"deal-1","source":"offer","reason":"proof failed: the Steam token is too close to its expiry to start a proof","demanded":true}
+{"event":"ProofFailed","dealId":"deal-1","source":"offer","reason":"proof failed: the Steam token is too close to its expiry to start a proof","demanded":true,"undelivered":false}
 {"event":"ProofSubmitted","dealId":"deal-1","source":"offer","verified":false,"reason":"refused","prover":"wasm","demanded":true}
 {"event":"ProofSuppressed","dealId":"deal-1","source":"offer","reason":"no notary prover is configured on this host","retryAfterSeconds":30}
 {"event":"TradeStatusReported","dealId":"deal-1","source":"offer","steamStatusCode":2}
 {"event":"DuplicateWriteSuppressed","kind":"create_offer","dealId":"deal-1","directiveId":"dir-3","phase":"completed","steamOfferId":"777"}
 {"event":"CreateUnanswered","dealId":"deal-1","directiveId":"dir-1","error":"timeout"}
 {"event":"SteamWriteDeferred","kind":"create_offer","directiveId":"dir-4","reason":"not sent: the Steam proxy could not be reached","dealId":"deal-2","retryAfterSeconds":null}
+{"event":"SteamWriteDeferred","kind":"cancel_offer","directiveId":"dir-5","reason":"not sent: the Steam proxy could not be reached","dealId":"deal-3","retryAfterSeconds":null,"steamOfferId":"556"}
 {"event":"SteamProxyUnreachable","dealIds":["deal-1","deal-2"],"detail":"could not connect to the proxy: ECONNREFUSED"}
 {"event":"SteamProxyRecovered"}
+{"event":"SteamProxyMissing","dealIds":["deal-1"],"detail":"no Steam proxy is held, and this tracker requires one"}
 {"event":"CycleFailed","reason":"boom"}
 {"event":"DirectiveReportFailed","kind":"create_offer","directiveId":"dir-1","reason":"HTTP 500"}
 {"event":"TradeStatusReportFailed","dealId":"deal-1","source":"offer","steamStatusCode":3,"reason":"HTTP 500"}

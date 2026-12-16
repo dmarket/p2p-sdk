@@ -25,7 +25,7 @@ services:
     restart: unless-stopped
 
   sdk:
-    image: ghcr.io/dmarket/p2p-sdk:2.0.0-beta@sha256:<digest>
+    image: ghcr.io/dmarket/p2p-sdk:2.0.1-beta@sha256:<digest>
     network_mode: "service:net"
     restart: unless-stopped
     # One account at one proof slot: idle + 700 MB + the 1 GB uptime reserve (README: Sizing the machine).

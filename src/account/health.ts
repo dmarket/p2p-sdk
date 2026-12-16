@@ -44,14 +44,14 @@ export class AccountHealth {
   /** The account's health right now. */
   snapshot(): Health {
     const state = this.#state();
-    this.#reducer.prune(state.trackedDealIds);
+    this.#reducer.prune(state.trackedDeals);
     return this.#reducer.snapshot(state);
   }
 
   /** The tracker's state is not readable once it is stopped: nothing is tracked then, and nothing is kept. */
   #prune(): void {
     try {
-      this.#reducer.prune(this.#state().trackedDealIds);
+      this.#reducer.prune(this.#state().trackedDeals);
     } catch {
       this.#reducer.prune([]);
     }

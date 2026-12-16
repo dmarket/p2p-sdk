@@ -1,6 +1,6 @@
 {
   "name": "dmarket-p2p-sdk",
-  "version": "2.0.0-beta",
+  "version": "2.0.1-beta",
   "private": true,
   "description": "Headless seller client for DMarket P2P trading",
   "license": "MIT",
@@ -25,7 +25,7 @@
     "typescript-eslint": "8.72.0"
   },
   "dependencies": {
-    "@dmarket/p2p-tracker-headless": "2.0.0-beta"
+    "@dmarket/p2p-tracker-headless": "2.0.1-beta"
   },
   "overrides": {
     "ws": "8.23.2"

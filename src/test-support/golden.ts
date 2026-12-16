@@ -35,6 +35,11 @@ export function goldenEvent(name: string, changes: Readonly<Record<string, unkno
   return JSON.stringify(golden("lifecycle-events.golden.jsonl", "event", name, changes));
 }
 
+/** As [goldenEvent], the golden line whose `directiveId` is `directiveId`: for an event the file has more than once. */
+export function goldenEventOf(directiveId: string, changes: Readonly<Record<string, unknown>> = {}): string {
+  return JSON.stringify(golden("lifecycle-events.golden.jsonl", "directiveId", directiveId, changes));
+}
+
 /** A proof failure of `type`, as `onProofOutcome` gives it, from `proof-failures.golden.jsonl`. */
 export function goldenFailure(
   type: ProofFailure["type"],

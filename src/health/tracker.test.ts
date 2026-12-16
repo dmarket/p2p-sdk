@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import { maxClockSkewMs, reasons, type ProofFailure, type TrackerState } from "@dmarket/p2p-tracker-headless";
 
-import { goldenEvent as ev, goldenFailure } from "../test-support/golden.js";
+import { goldenEvent as ev, goldenEventOf, goldenFailure } from "../test-support/golden.js";
 import { isoInstant } from "../time.js";
 import type { ProblemCode } from "./problems.js";
 import { HealthTracker, type Health, type Problem } from "./tracker.js";
@@ -35,6 +35,8 @@ interface StateOptions {
   proxyHeld?: boolean;
   /** Whether the library is pinned to a Steam proxy; not by default. */
   proxyRequired?: boolean;
+  /** The tracked deals with their offer and record; by default each of `tracked`, with neither. */
+  trackedDeals?: TrackerState["trackedDeals"];
 }
 
 /** What `trackerState()` gives, with a token for 24 hours and the key held unless told otherwise. */
@@ -47,7 +49,10 @@ function state(options: StateOptions = {}): TrackerState {
     steamTokenExpiresAtMs: expiresIn === null ? null : T0 + expiresIn,
     linkedSteamId: STEAM_ID,
     readySinceMs: options.readySince ?? null,
-    trackedDealIds: options.tracked ?? [],
+    trackedDealIds: options.tracked ?? options.trackedDeals?.map((it) => it.dealId) ?? [],
+    trackedDeals:
+      options.trackedDeals ??
+      (options.tracked ?? []).map((dealId) => ({ dealId, steamOfferId: null, transactionId: null })),
     clockOffsetMs: offset,
     clockSkewed: offset !== null && Math.abs(offset) > maxClockSkewMs(),
     steamNotLinked: options.steamNotLinked ?? false,
@@ -67,9 +72,9 @@ function state(options: StateOptions = {}): TrackerState {
 }
 
 /** A health tracker on a clock that starts at T0, its SDK at 0.1.0 and its library at 1.2.3. */
-function fresh() {
+function fresh(accountId?: string) {
   const clock = { now: T0 };
-  const health = new HealthTracker(() => clock.now, "0.1.0", "1.2.3");
+  const health = new HealthTracker(() => clock.now, "0.1.0", "1.2.3", accountId);
   return {
     clock,
     health,
@@ -93,8 +98,8 @@ const cycleCompleted = (watching = 0) =>
   ev("CycleCompleted", { directivesExecuted: 0, reportsSent: 0, proofsSubmitted: 0, watching });
 const executed = (kind: string, status: string, dealId: string, error: string | null = null, offer: string | null = null) =>
   ev("DirectiveExecuted", { kind, status, steamOfferId: offer, dealId, error });
-const dropped = (kind: string, directiveId: string, reason: string, dealId?: string) =>
-  ev("DirectiveDropped", { kind, directiveId, reason, dealId });
+const dropped = (kind: string, directiveId: string, reason: string, dealId?: string, steamOfferId?: string) =>
+  ev("DirectiveDropped", { kind, directiveId, reason, dealId, steamOfferId });
 const deferred = (kind: string, directiveId: string, reason: string, dealId: string) =>
   ev("SteamWriteDeferred", { kind, directiveId, reason, dealId });
 const serverError = (statusCode: number) => ev("MarketplaceServerError", { endpoint: "heartbeat", statusCode });
@@ -207,8 +212,8 @@ test("an affected deal carries its deadline when the heartbeat gave one", () => 
   const problem = single(state({ deadlines: { "deal-1": deadline } }));
   assert.equal(problem.code, "DIRECTIVE_FAILED");
   assert.deepEqual(problem.affectedDeals, [
-    { dealId: "deal-1", deadline: isoInstant(deadline) },
-    { dealId: "deal-2", deadline: null },
+    { dealId: "deal-1", deadline: isoInstant(deadline), steamOfferId: null, transactionId: null },
+    { dealId: "deal-2", deadline: null, steamOfferId: null, transactionId: null },
   ]);
 });
 
@@ -519,8 +524,8 @@ test("a proof due with no prover names its deals with their deadlines", () => {
   assert.equal(problem.code, "PROVER_DISABLED");
   assert.equal(problem.severity, "degraded");
   assert.deepEqual(problem.affectedDeals, [
-    { dealId: "deal-1", deadline: isoInstant(deadline) },
-    { dealId: "deal-2", deadline: null },
+    { dealId: "deal-1", deadline: isoInstant(deadline), steamOfferId: null, transactionId: null },
+    { dealId: "deal-2", deadline: null, steamOfferId: null, transactionId: null },
   ]);
   assert.ok(problem.message.includes("prover"), problem.message);
 });
@@ -590,6 +595,250 @@ test("a cancel leased with no usable token is reported by deal", () => {
   assert.equal(problem.severity, "degraded");
   assert.deepEqual(deals(problem), ["deal-1", "deal-2"], "a create held back is not a waiting cancel");
   assert.ok(problem.message.includes("PUT /v1/steam/session"), problem.message);
+});
+
+test("no hint of a pool account names a /v1 route: a missing token, an unreachable proxy and a cancel held for a token", () => {
+  const route = "PATCH /v2/accounts/bot-7 {steam: {accessToken, proxy}}";
+  const pooled = fresh("bot-7");
+  const legacy = fresh("default");
+  const message = (t: Fresh, code: ProblemCode, at: TrackerState) =>
+    t.health.snapshot(at).problems.find((p) => p.code === code)?.message ?? "";
+  assert.equal(message(pooled, "STEAM_TOKEN_MISSING", tokenMissing()), `push a Steam access token: ${route}`);
+  assert.equal(message(legacy, "STEAM_TOKEN_MISSING", tokenMissing()), "push a Steam access token: PUT /v1/steam/session");
+  const down = state({ proxyDownSince: 0, proxyHeld: true });
+  assert.ok(message(pooled, "STEAM_PROXY_UNREACHABLE", down).endsWith(`proxy is pushed: ${route}`));
+  assert.ok(message(legacy, "STEAM_PROXY_UNREACHABLE", down).endsWith("proxy is pushed: PUT /v1/steam/session"));
+  heartbeatWithoutToken(pooled, "deal-1");
+  heartbeatWithoutToken(legacy, "deal-1");
+  assert.ok(message(pooled, "STEAM_CANCEL_PENDING", tokenMissing()).endsWith(`is pushed (${route})`));
+  assert.ok(message(legacy, "STEAM_CANCEL_PENDING", tokenMissing()).endsWith("is pushed (PUT /v1/steam/session)"));
+  // Every problem a pool account can show at once here: none sends it to /v1, which reaches the account default.
+  const all = pooled.health.snapshot(state({ hasKey: false, tokenExpiresIn: null, proxyRequired: true, proxyDownSince: 0 }));
+  assert.ok(all.problems.length >= 4, all.problems.map((p) => p.code).join());
+  for (const p of all.problems) assert.ok(!p.message.includes("/v1/"), `${p.code}: ${p.message}`);
+});
+
+test("a deal id bought again: an earlier attempt's problem keeps its offer; the tracked one has its record", () => {
+  const t = fresh("bot-7");
+  // The first attempt's offer 111 waits for a token to be cancelled; the deal id is bought again, with offer 222.
+  t.event(cycleStarted());
+  t.event(heartbeat(1));
+  t.event(dropped("cancel_offer", "dir-1", reasons().steamSessionMissing, "deal-1", "111"));
+  t.event(executed("cancel_offer", "FAILED", "deal-1", "Steam cancel refused with EResult 16", "111"));
+  const deadline = T0 + 2 * HOUR;
+  const at = state({
+    tokenExpiresIn: null,
+    trackedDeals: [{ dealId: "deal-1", steamOfferId: "222", transactionId: "tx-2" }],
+    deadlines: { "deal-1": deadline },
+  });
+  const problems = t.health.snapshot(at).problems;
+  const failed = problems.find((p) => p.code === "DIRECTIVE_FAILED");
+  assert.deepEqual(failed?.affectedDeals, [
+    { dealId: "deal-1", deadline: null, steamOfferId: "111", transactionId: null },
+  ]);
+  // A problem of the tracked deal names the attempt DMarket tracks now: its offer, its record and its deadline.
+  const missing = problems.find((p) => p.code === "STEAM_TOKEN_MISSING");
+  assert.deepEqual(missing?.affectedDeals, [
+    { dealId: "deal-1", deadline: isoInstant(deadline), steamOfferId: "222", transactionId: "tx-2" },
+  ]);
+
+  // The new attempt's cancel waits too: two attempts of one deal id, not one merged entry.
+  t.event(dropped("cancel_offer", "dir-2", reasons().steamSessionMissing, "deal-1", "222"));
+  // A success of the new attempt settles its own, not the earlier offer's failed cancel.
+  t.event(executed("create_offer", "SUCCESS", "deal-1", null, "222"));
+  const after = t.health.snapshot(at).problems;
+  assert.deepEqual(
+    after.find((p) => p.code === "STEAM_CANCEL_PENDING")?.affectedDeals.map((d) => [d.steamOfferId, d.transactionId]),
+    [["222", "tx-2"]],
+    "the earlier cancel ran (it failed), the new one waits",
+  );
+  assert.deepEqual(after.find((p) => p.code === "DIRECTIVE_FAILED")?.affectedDeals.map((d) => d.steamOfferId), ["111"]);
+});
+
+test("leases of a new attempt do not keep an earlier attempt's failure open past its next issue", () => {
+  const t = fresh("bot-7");
+  const first = state({ trackedDeals: [{ dealId: "deal-1", steamOfferId: "111", transactionId: "tx-1" }] });
+  t.health.snapshot(first);
+  t.event(executed("cancel_offer", "FAILED", "deal-1", "Steam cancel refused with EResult 16", "111"));
+  // The deal id is bought again: attempt 2 is tracked, and its create is leased on every heartbeat.
+  const second = state({ trackedDeals: [{ dealId: "deal-1", steamOfferId: "222", transactionId: "tx-2" }] });
+  assert.ok(t.codes(second).includes("DIRECTIVE_FAILED"), "attempt 1's failure stands while it may come again");
+  for (let i = 0; i < 8; i++) {
+    t.advance(5 * MINUTE + SECOND);
+    t.event(executed("create_offer", "SUCCESS", "deal-1", null, "222"));
+    t.health.snapshot(second);
+  }
+  assert.ok(!t.codes(second).includes("DIRECTIVE_FAILED"), "after 40 minutes of attempt 2's leases it is gone");
+});
+
+test("a cancel that names no offer settles every waiting cancel of its deal", () => {
+  const t = fresh("bot-7");
+  t.event(cycleStarted());
+  t.event(heartbeat(1));
+  t.event(dropped("cancel_offer", "dir-1", reasons().steamSessionMissing, "deal-1", "111"));
+  assert.ok(t.codes(tokenMissing()).includes("STEAM_CANCEL_PENDING"));
+  // A refused cancel of an older library names no offer: it ran, however it ended.
+  t.event(executed("cancel_offer", "FAILED", "deal-1", "refused: another Steam account"));
+  const codes = t.codes(tokenMissing());
+  assert.ok(!codes.includes("STEAM_CANCEL_PENDING"), codes.join());
+  assert.ok(codes.includes("DIRECTIVE_FAILED"));
+});
+
+test("a failure that named no offer keeps the record of its attempt and is not shown under a later one", () => {
+  const t = fresh("bot-7");
+  t.health.snapshot(state({ trackedDeals: [{ dealId: "deal-1", steamOfferId: null, transactionId: "tx-1" }] }));
+  t.event(executed("create_offer", "FAILED", "deal-1", "item gone"));
+  const deadline = T0 + 2 * HOUR;
+  const later = state({
+    trackedDeals: [{ dealId: "deal-1", steamOfferId: "222", transactionId: "tx-2" }],
+    deadlines: { "deal-1": deadline },
+  });
+  const failed = t.health.snapshot(later).problems.find((p) => p.code === "DIRECTIVE_FAILED");
+  assert.deepEqual(failed?.affectedDeals, [
+    { dealId: "deal-1", deadline: null, steamOfferId: null, transactionId: "tx-1" },
+  ]);
+  // A success of the later attempt does not settle it.
+  t.event(executed("create_offer", "SUCCESS", "deal-1", null, "222"));
+  assert.ok(t.codes(later).includes("DIRECTIVE_FAILED"));
+});
+
+const ref = (dealId: string, steamOfferId: string | null, transactionId: string | null) => ({
+  dealId,
+  steamOfferId,
+  transactionId,
+});
+
+test("an event's attempt is read from the tracking as of the last event, with no health read before it", () => {
+  const t = fresh("bot-7");
+  // The account's health is never read: the tracking reaches the tracker through prune(), as each event does.
+  t.health.prune([ref("deal-1", null, "tx-1")]);
+  t.event(executed("create_offer", "FAILED", "deal-1", "item gone"));
+  t.health.prune([ref("deal-1", "222", "tx-2")]);
+  t.event(executed("create_offer", "SUCCESS", "deal-1", null, "222"));
+  const failed = t.health.snapshot(state({ trackedDeals: [ref("deal-1", "222", "tx-2")] })).problems;
+  assert.deepEqual(failed.find((p) => p.code === "DIRECTIVE_FAILED")?.affectedDeals, [
+    { dealId: "deal-1", deadline: null, steamOfferId: null, transactionId: "tx-1" },
+  ]);
+});
+
+test("one offer's waiting cancel is one entry for its life, through tracking and after it, and stays on time", () => {
+  const t = fresh("bot-7");
+  t.health.prune([ref("deal-1", "111", "tx-1")]);
+  t.event(dropped("cancel_offer", "dir-1", reasons().steamSessionMissing, "deal-1", "111"));
+  // The deal leaves tracking; DMarket issues the cancel again 20 minutes later.
+  t.health.prune([]);
+  t.advance(20 * MINUTE);
+  t.event(dropped("cancel_offer", "dir-1", reasons().steamSessionMissing, "deal-1", "111"));
+  t.advance(20 * MINUTE);
+  const pending = t.health.snapshot(tokenMissing()).problems.find((p) => p.code === "STEAM_CANCEL_PENDING");
+  assert.deepEqual(pending?.affectedDeals, [
+    { dealId: "deal-1", deadline: null, steamOfferId: "111", transactionId: "tx-1" },
+  ]);
+  assert.equal(t.health.dealEntries().attempts.cancelsAwaitingToken, 1);
+  t.health.prune([]);
+  const onTime = t.health
+    .snapshot(state({ tokenExpiresIn: 24 * HOUR }))
+    .problems.find((p) => p.code === "STEAM_CANCEL_PENDING");
+  assert.ok(onTime && !onTime.message.includes("has not for over"), onTime?.message);
+});
+
+test("a cancel that names no offer settles the deal's waiting cancels of every record", () => {
+  const t = fresh("bot-7");
+  t.health.snapshot(state({ trackedDeals: [ref("deal-1", "111", "tx-1")] }));
+  t.event(dropped("cancel_offer", "dir-1", reasons().steamSessionMissing, "deal-1", "111"));
+  t.health.snapshot(state({ trackedDeals: [ref("deal-1", "222", "tx-2")] }));
+  t.event(dropped("cancel_offer", "dir-2", reasons().steamSessionMissing, "deal-1", "222"));
+  assert.equal(t.health.dealEntries().attempts.cancelsAwaitingToken, 2);
+  t.event(executed("cancel_offer", "FAILED", "deal-1", "refused: another Steam account"));
+  assert.equal(t.health.dealEntries().attempts.cancelsAwaitingToken, 0);
+});
+
+test("the problems kept per attempt age out with no health read", () => {
+  const t = fresh("bot-7");
+  t.event(dropped("cancel_offer", "dir-1", reasons().steamSessionMissing, "deal-1", "111"));
+  t.event(executed("cancel_offer", "FAILED", "deal-2", "refused", "333"));
+  t.event(cancelChecked("deal-3", "444", "already_traded", 3));
+  const one = { cancelsAwaitingToken: 1, directiveFailures: 1, acceptedAfterCancel: 1 };
+  assert.deepEqual(t.health.dealEntries().attempts, one);
+  t.advance(15 * DAY);
+  t.health.prune([]);
+  const none = { cancelsAwaitingToken: 0, directiveFailures: 0, acceptedAfterCancel: 0 };
+  assert.deepEqual(t.health.dealEntries().attempts, none);
+});
+
+test("a create of a new attempt whose offer DMarket has not bound yet leaves an earlier attempt's failure", () => {
+  const t = fresh("bot-7");
+  t.health.prune([ref("deal-1", null, "tx-1")]);
+  t.event(executed("create_offer", "FAILED", "deal-1", "item gone"));
+  // Attempt 2 is tracked with no offer yet; its create succeeds with offer 222.
+  t.health.prune([ref("deal-1", null, "tx-2")]);
+  t.event(executed("create_offer", "SUCCESS", "deal-1", null, "222"));
+  assert.equal(t.health.dealEntries().attempts.directiveFailures, 1, "attempt 1's failure stays");
+});
+
+test("an attempt known by its deal alone keeps one entry whether its record is known at an event or not", () => {
+  const t = fresh("bot-7");
+  t.health.prune([ref("deal-1", null, "tx-1")]);
+  t.event(executed("create_offer", "FAILED", "deal-1", "item gone"));
+  // The deal leaves tracking, and the same create fails again with no record to read.
+  t.health.prune([]);
+  t.event(executed("create_offer", "FAILED", "deal-1", "item gone"));
+  assert.equal(t.health.dealEntries().attempts.directiveFailures, 1);
+  const failed = t.health.snapshot(state()).problems.find((p) => p.code === "DIRECTIVE_FAILED");
+  assert.deepEqual(failed?.affectedDeals.map((d) => d.transactionId), ["tx-1"]);
+
+  // The other way: first with no record, then with one.
+  const u = fresh("bot-7");
+  u.event(executed("create_offer", "FAILED", "deal-2", "item gone"));
+  u.health.prune([ref("deal-2", null, "tx-9")]);
+  u.event(executed("create_offer", "FAILED", "deal-2", "item gone"));
+  assert.equal(u.health.dealEntries().attempts.directiveFailures, 1);
+});
+
+test("a cancel held back by the proxy is a lease of its own offer's failure", () => {
+  const t = fresh("bot-7");
+  t.event(executed("cancel_offer", "FAILED", "deal-3", "Steam cancel refused", "556"));
+  // DMarket issues the cancel again every ten minutes; the proxy keeps it from going out, naming its offer.
+  for (let i = 0; i < 5; i++) {
+    t.advance(10 * MINUTE);
+    t.event(goldenEventOf("dir-5"));
+    t.health.prune([]);
+  }
+  assert.ok(t.codes(state()).includes("DIRECTIVE_FAILED"), "50 minutes of leases: the failure stands");
+});
+
+test("a retried cancel of an earlier offer takes no record of the purchase that reused its deal id", () => {
+  const t = fresh("bot-7");
+  t.health.prune([ref("deal-1", "111", "tx-1")]);
+  t.event(dropped("cancel_offer", "dir-1", reasons().steamSessionMissing, "deal-1", "111"));
+  // The deal id is bought again, no offer bound yet; the old offer's cancel is retried and runs.
+  t.health.prune([ref("deal-1", null, "tx-2")]);
+  t.event(executed("cancel_offer", "SUCCESS", "deal-1", null, "111"));
+  assert.equal(t.health.dealEntries().attempts.cancelsAwaitingToken, 0, "the old offer's cancel ran");
+});
+
+test("a retried cancel of an earlier offer leaves the offer-less failure of a purchase reusing its deal id", () => {
+  const t = fresh("bot-7");
+  t.health.prune([ref("deal-1", null, "tx-2")]);
+  t.event(executed("create_offer", "FAILED", "deal-1", "item gone"));
+  t.event(executed("cancel_offer", "SUCCESS", "deal-1", null, "111"));
+  assert.equal(t.health.dealEntries().attempts.directiveFailures, 1, "the new purchase's failure stands");
+
+  // A failure known by its deal alone is still settled by any outcome of the deal.
+  const u = fresh("bot-7");
+  u.event(executed("create_offer", "FAILED", "deal-2", "item gone"));
+  u.event(executed("create_offer", "SUCCESS", "deal-2", null, "222"));
+  assert.equal(u.health.dealEntries().attempts.directiveFailures, 0);
+});
+
+test("a cancel that ran names its offer and settles that offer's waiting cancel alone", () => {
+  const t = fresh("bot-7");
+  t.event(dropped("cancel_offer", "dir-1", reasons().steamSessionMissing, "deal-1", "111"));
+  t.event(dropped("cancel_offer", "dir-2", reasons().steamSessionMissing, "deal-1", "222"));
+  // The library names the cancelled offer on every executed cancel: the exact attempt, not the deal-wide fallback.
+  t.event(executed("cancel_offer", "SUCCESS", "deal-1", null, "111"));
+  const pending = t.health.snapshot(tokenMissing()).problems.find((p) => p.code === "STEAM_CANCEL_PENDING");
+  assert.deepEqual(pending?.affectedDeals.map((d) => d.steamOfferId), ["222"], "offer 222's cancel still waits");
 });
 
 test("a waiting cancel stands through heartbeats that no longer carry it and keeps its since", () => {
@@ -833,7 +1082,8 @@ test("low memory is reported from start", () => {
 /**
  * `fixtures/health/<name>.json`, written by the Kotlin SDK's `HealthTracker` (version 1.2.3) on these inputs. Edited by
  * hand for what this SDK does on purpose: `version` is the SDK's (0.1.0), `libraryVersion` the library's (1.2.3), the
- * update problems name the library's version, and `steamProxy` is added.
+ * update problems name the library's version, `steamProxy` is added, and each affected deal names its `steamOfferId`
+ * and `transactionId`.
  */
 function assertMatchesFixture(name: string, snapshot: Health): void {
   const expected = readFileSync(join(process.cwd(), "fixtures", "health", `${name}.json`), "utf8");
@@ -1015,14 +1265,15 @@ test("proofFailures, proverFailures and classifiedProofs are pruned by the track
   t.health.proofOutcome({ dealId: "deal-1", failure: goldenFailure("upgrade_refused", { status: 503 }) });
   t.health.proofOutcome({ dealId: "deal-2", failure: goldenFailure("upgrade_refused", { status: 503 }) });
   t.event(proofFailed("deal-3", "HostedProofException: boom"));
-  t.health.prune(["deal-2"]);
+  t.health.prune([{ dealId: "deal-2", steamOfferId: null, transactionId: null }]);
   const held = t.health.dealEntries();
   for (const ids of [held.proofFailures, held.proverFailures, held.classifiedProofs]) {
     assert.ok(ids.every((id) => id === "deal-2"), `left over: ${ids.join(",")}`);
   }
   assert.deepEqual(held.classifiedProofs, ["deal-2"]);
   t.health.prune([]);
-  assert.deepEqual(t.health.dealEntries(), { proofFailures: [], proverFailures: [], classifiedProofs: [] });
+  const { proofFailures, proverFailures, classifiedProofs } = t.health.dealEntries();
+  assert.deepEqual([proofFailures, proverFailures, classifiedProofs], [[], [], []]);
 });
 
 test("a thrown cycle shows CYCLE_FAILED on the account and the next normally ended cycle clears it", () => {
